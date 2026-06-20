@@ -1,0 +1,619 @@
+"""CLI entry point for secondbrain-agent."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+import click
+import yaml
+from dotenv import load_dotenv
+
+from secondbrain_agent.action_extractor import ActionItemExtractor
+from secondbrain_agent.classifier import Classifier
+from secondbrain_agent.importers import chatgpt as chatgpt_importer
+from secondbrain_agent.importers import claude as claude_importer
+from secondbrain_agent.llm import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OPENAI_MODEL,
+    DEFAULT_PROVIDER,
+    DEFAULT_TIMEOUT_SECONDS,
+    LLMProvider,
+    OllamaProvider,
+    OpenAIProvider,
+)
+from secondbrain_agent.manifest import ImportManifest
+from secondbrain_agent.models import Conversation
+from secondbrain_agent.obsidian_writer import (
+    conversation_filename,
+    safe_filename,
+    update_raw_note_needs_review,
+    update_raw_note_processed,
+    write_note,
+)
+from secondbrain_agent.privacy import PrivacyFilter, write_needs_review_note
+from secondbrain_agent.raw_notes import find_unprocessed_raw_chat_notes
+from secondbrain_agent.report import ProcessingReport, _default_next_actions, write_report
+from secondbrain_agent.skill_registry import SkillRegistry
+from secondbrain_agent.summarizer import summarize_conversation, write_summary_note
+from secondbrain_agent.permanent_candidate import (
+    PermanentCandidateGenerator,
+    is_permanent_candidate,
+    write_candidate_note,
+)
+from secondbrain_agent.synthesizer import KnowledgeSynthesizer, write_synthesis_note
+from secondbrain_agent.vault_search import VaultSearch
+
+
+@dataclass(frozen=True)
+class ProcessTarget:
+    conv: Conversation
+    raw_note_path: Path | None
+    source_file: Path | None
+
+
+def _load_config(config_path: Path) -> dict:
+    if not config_path.exists():
+        raise click.ClickException(f"Config file not found: {config_path}")
+    with config_path.open(encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def _detect_format(path: Path) -> Optional[str]:
+    """Return 'chatgpt', 'claude', or None for unrecognized files."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(data, list) or not data:
+        return None
+    first = data[0]
+    if isinstance(first, dict):
+        if "mapping" in first:
+            return "chatgpt"
+        if "chat_messages" in first:
+            return "claude"
+    return None
+
+
+def _find_export_files(imports_dir: Path) -> list[tuple[Path, str]]:
+    results = []
+    for f in sorted(imports_dir.rglob("*.json")):
+        if not f.is_file():
+            continue
+        fmt = _detect_format(f)
+        if fmt:
+            results.append((f, fmt))
+    return results
+
+
+def _display_export_path(path: Path, imports_dir: Path) -> str:
+    try:
+        return str(path.relative_to(imports_dir))
+    except ValueError:
+        return path.name
+
+
+def _parse_export(path: Path, fmt: str):
+    if fmt == "chatgpt":
+        return chatgpt_importer.parse_export(path)
+    return claude_importer.parse_export(path)
+
+
+def _find_process_targets(
+    raw_notes_dir: Path,
+    limit: int | None = None,
+) -> list[ProcessTarget]:
+    raw_notes = find_unprocessed_raw_chat_notes(raw_notes_dir, limit=limit)
+    return [
+        ProcessTarget(
+            conv=note.conversation,
+            raw_note_path=note.path,
+            source_file=note.path,
+        )
+        for note in raw_notes
+    ]
+
+
+def _parse_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _llm_config(cfg: dict) -> dict:
+    return cfg.get("llm", {}) or {}
+
+
+def _llm_provider_name(cfg: dict) -> str:
+    return str(_llm_config(cfg).get("provider", DEFAULT_PROVIDER)).lower()
+
+
+def _llm_model_name(cfg: dict) -> str:
+    llm_cfg = _llm_config(cfg)
+    provider_name = _llm_provider_name(cfg)
+    if provider_name == "openai":
+        return str(llm_cfg.get("model", DEFAULT_OPENAI_MODEL))
+    return str(llm_cfg.get("model", DEFAULT_OLLAMA_MODEL))
+
+
+def _llm_max_output_tokens(llm_cfg: dict) -> int:
+    return _parse_int(
+        llm_cfg.get("max_output_tokens", llm_cfg.get("max_tokens")),
+        DEFAULT_MAX_OUTPUT_TOKENS,
+    )
+
+
+def _build_llm_provider(cfg: dict) -> LLMProvider:
+    llm_cfg = _llm_config(cfg)
+    provider_name = _llm_provider_name(cfg)
+    max_output_tokens = _llm_max_output_tokens(llm_cfg)
+
+    if provider_name == "openai":
+        api_key = os.environ.get("OPENAI_API_KEY", "")
+        if not api_key:
+            raise click.ClickException("OPENAI_API_KEY not set. Add it to .env or environment.")
+        return OpenAIProvider(
+            api_key=api_key,
+            model=str(llm_cfg.get("model", DEFAULT_OPENAI_MODEL)),
+            max_output_tokens=max_output_tokens,
+        )
+
+    if provider_name == "ollama":
+        return OllamaProvider(
+            model=str(llm_cfg.get("model", DEFAULT_OLLAMA_MODEL)),
+            base_url=str(llm_cfg.get("base_url", DEFAULT_OLLAMA_BASE_URL)),
+            temperature=_parse_float(llm_cfg.get("temperature"), 0.2),
+            num_ctx=_parse_int(llm_cfg.get("num_ctx"), 4096),
+            timeout_seconds=_parse_int(
+                llm_cfg.get("timeout_seconds"),
+                DEFAULT_TIMEOUT_SECONDS,
+            ),
+            max_output_tokens=max_output_tokens,
+        )
+
+    raise click.ClickException(f"Unsupported LLM provider: {provider_name}")
+
+
+@click.group()
+@click.option(
+    "--config", "config_path", default="config.yaml", show_default=True,
+    help="Path to config.yaml",
+)
+@click.pass_context
+def main(ctx: click.Context, config_path: str) -> None:
+    """Secondbrain Agent: import AI conversations into Obsidian."""
+    load_dotenv()
+    cfg = _load_config(Path(config_path))
+    ctx.ensure_object(dict)
+    ctx.obj["cfg"] = cfg
+
+
+@main.command(name="import")
+@click.option("--dry-run", is_flag=True, help="Preview imports without writing files.")
+@click.pass_context
+def import_cmd(ctx: click.Context, dry_run: bool) -> None:
+    """Import conversations from export files into Obsidian raw notes."""
+    cfg = ctx.obj["cfg"]
+    imports_dir = Path(cfg["importer"]["imports_dir"])
+    manifest_path = Path(cfg["importer"]["manifest_path"])
+    raw_notes_dir = Path(cfg["obsidian"]["vault_path"]) / cfg["obsidian"]["raw_notes_dir"]
+
+    if not imports_dir.exists():
+        raise click.ClickException(f"Imports directory not found: {imports_dir}")
+
+    manifest = ImportManifest(manifest_path)
+    export_files = _find_export_files(imports_dir)
+
+    if not export_files:
+        click.echo("No recognized export files found.")
+        return
+
+    total = 0
+    skipped = 0
+    written = 0
+
+    for path, fmt in export_files:
+        click.echo(f"Found {fmt} export: {_display_export_path(path, imports_dir)}")
+        for conv in _parse_export(path, fmt):
+            total += 1
+            if manifest.is_imported(conv):
+                skipped += 1
+                click.echo(f"  [skip] {conv.title!r}")
+                continue
+            if dry_run:
+                click.echo(f"  [would import] {conv.title!r}")
+            else:
+                out_path = write_note(conv, raw_notes_dir)
+                manifest.record(conv, out_path)
+                click.echo(f"  [imported] {conv.title!r} → {out_path.name}")
+            written += 1
+
+    if not dry_run:
+        manifest.save()
+
+    verb = "would import" if dry_run else "imported"
+    click.echo(f"\nDone: {written} {verb}, {skipped} skipped (of {total} total).")
+
+
+@main.command()
+@click.option("--dry-run", is_flag=True, help="Preview what would be processed without writing files.")
+@click.option("--limit", type=int, default=None, help="Maximum number of unprocessed raw notes to process.")
+@click.pass_context
+def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
+    """Generate LLM summaries for unprocessed raw AI chat notes."""
+    cfg = ctx.obj["cfg"]
+    vault_path = Path(cfg["obsidian"]["vault_path"])
+    raw_notes_dir = vault_path / cfg["obsidian"]["raw_notes_dir"]
+    summary_notes_dir = vault_path / cfg["obsidian"]["summary_notes_dir"]
+    privacy_cfg = cfg.get("privacy", {}) or {}
+    needs_review_dir = vault_path / privacy_cfg.get(
+        "needs_review_dir", "00_Inbox/AI_Chats/Needs_Review"
+    )
+    privacy_filter = PrivacyFilter(
+        sensitive_keywords=privacy_cfg.get("sensitive_keywords", []) or []
+    )
+    skip_if_sensitive = bool(privacy_cfg.get("skip_if_sensitive", False))
+
+    model = _llm_model_name(cfg)
+    provider_name = _llm_provider_name(cfg)
+
+    if not dry_run:
+        provider = _build_llm_provider(cfg)
+    else:
+        provider = None  # type: ignore[assignment]
+
+    logs_cfg = cfg.get("logs", {}) or {}
+    agent_cfg = cfg.get("agent", {}) or {}
+    agent_dir = agent_cfg.get("agent_dir", "_Agent")
+    default_logs_dir = str(vault_path / agent_dir / "logs")
+    logs_dir = Path(logs_cfg.get("logs_dir", default_logs_dir))
+
+    targets = _find_process_targets(raw_notes_dir, limit=limit)
+    if not targets:
+        click.echo("No unprocessed raw chat notes found.")
+        return
+
+    if dry_run:
+        click.echo("[dry-run] Previewing process from raw notes — no files will be written.\n")
+
+    started_at = datetime.now(tz=timezone.utc)
+    total = 0
+    summarized = 0
+    skipped = 0
+    failed = 0
+    review_required = 0
+    output_paths: list[str] = []
+    errors: list[str] = []
+
+    classifier_cfg = cfg.get("classification", {}) or {}
+
+    for target in targets:
+        conv = target.conv
+        total += 1
+        raw_note_path = target.raw_note_path or raw_notes_dir / conversation_filename(conv)
+        stem = safe_filename(f"{conv.source}_{conv.source_id}_summary")
+        summary_path = summary_notes_dir / f"{stem}.md"
+        review_stem = safe_filename(f"{conv.source}_{conv.source_id}_needs_review")
+        planned_review_path = needs_review_dir / f"{review_stem}.md"
+        sensitivity = privacy_filter.check_conversation(conv)
+        sensitivity_label = "high" if sensitivity.is_sensitive else "low"
+
+        if skip_if_sensitive and sensitivity.is_sensitive:
+            review_required += 1
+            output_paths.append(str(planned_review_path))
+            if dry_run:
+                click.echo(
+                    f"  [would review] {conv.title!r} "
+                    f"(sensitivity: {sensitivity_label}) "
+                    f"→ {planned_review_path.name}"
+                )
+            else:
+                actual_review_path = write_needs_review_note(
+                    conv,
+                    sensitivity.reasons,
+                    needs_review_dir,
+                    source_file=str(target.source_file or raw_note_path),
+                    detected_sensitivity=sensitivity_label,
+                )
+                if raw_note_path.exists():
+                    update_raw_note_needs_review(
+                        raw_note_path,
+                        actual_review_path,
+                        sensitivity=sensitivity_label,
+                    )
+                output_paths[-1] = str(actual_review_path)
+                click.echo(f"  [needs review] {conv.title!r} → {actual_review_path.name}")
+            continue
+
+        if summary_path.exists():
+            if not dry_run and raw_note_path.exists():
+                update_raw_note_processed(raw_note_path, summary_path)
+            skipped += 1
+            click.echo(f"  [skip] {conv.title!r} (summary exists)")
+            continue
+
+        if dry_run:
+            source_hint = f" [{raw_note_path.name}]" if target.raw_note_path else ""
+            click.echo(
+                f"  [would summarize] {conv.title!r}{source_hint} "
+                f"(sensitivity: {sensitivity_label}) "
+                f"→ {summary_path.name}"
+            )
+            summarized += 1
+            output_paths.append(str(summary_path))
+            continue
+
+        try:
+            click.echo(f"  [summarizing] {conv.title!r} [skill: summarize_ai_chat] …")
+            assert provider is not None
+            llm_conv = (
+                privacy_filter.mask_conversation(conv)
+                if sensitivity.is_sensitive
+                else conv
+            )
+            summary = summarize_conversation(llm_conv, provider)
+            action_items = ActionItemExtractor(provider).extract(llm_conv)
+            classification = Classifier(
+                provider,
+                projects=classifier_cfg.get("projects") or [],
+                areas=classifier_cfg.get("areas") or [],
+            ).classify(llm_conv)
+            written_summary_path = write_summary_note(
+                conv,
+                summary,
+                summary_notes_dir,
+                action_items=action_items,
+                classification=classification,
+                raw_note_path=raw_note_path.stem,
+            )
+            if raw_note_path.exists():
+                update_raw_note_processed(
+                    raw_note_path,
+                    written_summary_path,
+                    sensitivity=sensitivity_label,
+                )
+            click.echo(f"  [done] {conv.title!r}")
+            summarized += 1
+            output_paths.append(str(written_summary_path))
+        except Exception as exc:
+            failed += 1
+            error_msg = f"{conv.title!r}: {exc}"
+            errors.append(error_msg)
+            review_path = write_needs_review_note(
+                conv,
+                [f"Processing failed: {exc}"],
+                needs_review_dir,
+                source_file=str(target.source_file or raw_note_path),
+                detected_sensitivity=sensitivity_label,
+            )
+            if raw_note_path.exists():
+                update_raw_note_needs_review(
+                    raw_note_path,
+                    review_path,
+                    sensitivity=sensitivity_label,
+                )
+            output_paths.append(str(review_path))
+            click.echo(f"  [failed] {conv.title!r} → {review_path.name}")
+
+    if dry_run:
+        click.echo(
+            f"\n[dry-run] {summarized} would summarize, "
+            f"{skipped} skipped, "
+            f"{review_required} would review "
+            f"(of {total} total). No files written."
+        )
+        return
+
+    finished_at = datetime.now(tz=timezone.utc)
+    report = ProcessingReport(
+        command="process",
+        started_at=started_at,
+        finished_at=finished_at,
+        model=model,
+        provider=provider_name,
+        processed_count=summarized,
+        skipped_count=skipped,
+        failed_count=failed,
+        review_required_count=review_required,
+        output_paths=output_paths,
+        errors=errors,
+    )
+    report.next_actions = _default_next_actions(report)
+    report_path = write_report(report, logs_dir)
+
+    click.echo(
+        "\nDone: "
+        f"{summarized} summarized, "
+        f"{skipped} skipped, "
+        f"{failed} failed, "
+        f"{review_required} review-required "
+        f"(of {total} total)."
+    )
+    click.echo(f"Report written to: {report_path}")
+
+
+@main.command()
+@click.argument("query")
+@click.option("--max-results", default=10, show_default=True, help="Maximum results to return.")
+@click.pass_context
+def search(ctx: click.Context, query: str, max_results: int) -> None:
+    """Search the Obsidian vault with a keyword query."""
+    cfg = ctx.obj["cfg"]
+    vault_path = Path(cfg["obsidian"]["vault_path"])
+    search_cfg = cfg.get("search", {}) or {}
+    allowed_dirs = search_cfg.get("allowed_dirs") or ["."]
+    excluded_dirs = search_cfg.get("excluded_dirs") or []
+
+    searcher = VaultSearch(vault_path, allowed_dirs=allowed_dirs, excluded_dirs=excluded_dirs)
+    results = searcher.search(query, max_results=max_results)
+
+    if not results:
+        click.echo("No results found.")
+        return
+
+    click.echo(f"Found {len(results)} result(s) for {query!r}:\n")
+    for i, r in enumerate(results, 1):
+        try:
+            rel = r.note_path.relative_to(vault_path)
+        except ValueError:
+            rel = r.note_path
+        click.echo(f"{i}. [{r.score:.2f}] {r.title}")
+        click.echo(f"   Path: {rel}")
+        click.echo(f"   {r.snippet}")
+        click.echo()
+
+
+@main.command()
+@click.argument("query")
+@click.option("--max-sources", default=5, show_default=True, help="Maximum source notes to include.")
+@click.option("--save", "save_note", is_flag=True, default=False, help="Write synthesis to syntheses_dir.")
+@click.option("--dry-run", is_flag=True, help="Preview synthesis without writing files.")
+@click.pass_context
+def synthesize(ctx: click.Context, query: str, max_sources: int, save_note: bool, dry_run: bool) -> None:
+    """Search the vault and synthesize an LLM answer grounded in your notes."""
+    cfg = ctx.obj["cfg"]
+    vault_path = Path(cfg["obsidian"]["vault_path"])
+    search_cfg = cfg.get("search", {}) or {}
+    allowed_dirs = search_cfg.get("allowed_dirs") or ["."]
+    excluded_dirs = search_cfg.get("excluded_dirs") or []
+
+    synth_cfg = cfg.get("synthesize", {}) or {}
+    syntheses_dir = vault_path / synth_cfg.get("syntheses_dir", "30_Resources/Syntheses")
+
+    searcher = VaultSearch(vault_path, allowed_dirs=allowed_dirs, excluded_dirs=excluded_dirs)
+    results = searcher.search(query, max_results=max_sources)
+
+    if not results:
+        click.echo("No relevant notes found for query.")
+        return
+
+    click.echo(f"Found {len(results)} source note(s) for synthesis.\n")
+    for i, r in enumerate(results, 1):
+        try:
+            rel = r.note_path.relative_to(vault_path)
+        except ValueError:
+            rel = r.note_path
+        click.echo(f"  {i}. [{r.score:.2f}] {r.title} — {rel}")
+
+    if dry_run:
+        click.echo(f"\n[dry-run] Would write synthesis to: {syntheses_dir / 'synthesis_<timestamp>_<query>.md'}")
+        return
+
+    provider = _build_llm_provider(cfg)
+
+    synthesizer = KnowledgeSynthesizer(provider)
+    synthesis_result = synthesizer.synthesize(query, results, max_sources=max_sources)
+
+    click.echo(f"\n{synthesis_result.synthesis.strip()}\n")
+    click.echo("Source wikilinks:")
+    for link in synthesis_result.source_links:
+        click.echo(f"  {link}")
+
+    if save_note:
+        out_path = write_synthesis_note(synthesis_result, syntheses_dir)
+        click.echo(f"\nSynthesis saved to: {out_path}")
+
+
+@main.command(name="generate-candidate")
+@click.option(
+    "--source", "source_path",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Path to a specific summary note. Scans summary_notes_dir when omitted.",
+)
+@click.option("--force", is_flag=True, help="Generate even if permanent_candidate is not set.")
+@click.option("--dry-run", is_flag=True, help="Preview candidates without writing files.")
+@click.pass_context
+def generate_candidate(
+    ctx: click.Context,
+    source_path: Optional[Path],
+    force: bool,
+    dry_run: bool,
+) -> None:
+    """Generate permanent note candidates from eligible summary notes."""
+    cfg = ctx.obj["cfg"]
+    vault_path = Path(cfg["obsidian"]["vault_path"])
+    summary_notes_dir = vault_path / cfg["obsidian"]["summary_notes_dir"]
+    candidates_cfg = cfg.get("permanent_candidates", {}) or {}
+    candidates_dir = vault_path / candidates_cfg.get("candidates_dir", "40_Permanent/Candidates")
+
+    if source_path is not None:
+        candidates = [source_path]
+    elif summary_notes_dir.exists():
+        candidates = sorted(summary_notes_dir.glob("*.md"))
+    else:
+        candidates = []
+
+    if not candidates:
+        click.echo("No summary notes found.")
+        return
+
+    provider = _build_llm_provider(cfg) if not dry_run else None
+    generator = PermanentCandidateGenerator(provider) if provider else None  # type: ignore[arg-type]
+
+    generated = 0
+    skipped = 0
+
+    for note_path in candidates:
+        eligible = force or is_permanent_candidate(note_path)
+        if not eligible:
+            skipped += 1
+            click.echo(f"  [skip] {note_path.name} (permanent_candidate not set)")
+            continue
+
+        if dry_run:
+            click.echo(
+                f"  [dry-run] Would generate candidate for {note_path.name}"
+                f" → {candidates_dir / ('candidate_*.md')}"
+            )
+            generated += 1
+            continue
+
+        assert generator is not None
+        result = generator.generate(note_path)
+        out_path = write_candidate_note(result, candidates_dir)
+        click.echo(f"  [done] {note_path.name} → {out_path.name}")
+        generated += 1
+
+    verb = "would generate" if dry_run else "generated"
+    click.echo(f"\nDone: {generated} {verb}, {skipped} skipped.")
+
+
+@main.command()
+@click.pass_context
+def scan(ctx: click.Context) -> None:
+    """Scan the imports directory for recognized export files."""
+    cfg = ctx.obj["cfg"]
+    imports_dir = Path(cfg["importer"]["imports_dir"])
+
+    if not imports_dir.exists():
+        raise click.ClickException(f"Imports directory not found: {imports_dir}")
+
+    export_files = _find_export_files(imports_dir)
+
+    if not export_files:
+        click.echo("No recognized export files found.")
+        return
+
+    click.echo(f"Found {len(export_files)} export file(s) in {imports_dir}:")
+    for path, fmt in export_files:
+        conversations = _parse_export(path, fmt)
+        click.echo(
+            f"  [{fmt}] {_display_export_path(path, imports_dir)} "
+            f"— {len(conversations)} conversation(s)"
+        )

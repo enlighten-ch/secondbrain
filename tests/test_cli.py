@@ -1,0 +1,838 @@
+"""Tests for the CLI commands."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import yaml
+from click.testing import CliRunner
+
+from secondbrain_agent.cli import main
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _make_config(tmp_path: Path) -> dict:
+    imports_dir = tmp_path / "imports"
+    imports_dir.mkdir()
+    vault_path = tmp_path / "vault"
+    vault_path.mkdir()
+    return {
+        "obsidian": {
+            "vault_path": str(vault_path),
+            "raw_notes_dir": "raw",
+            "summary_notes_dir": "summaries",
+        },
+        "importer": {
+            "imports_dir": str(imports_dir),
+            "manifest_path": str(imports_dir / ".manifest.json"),
+        },
+        "llm": {
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+        },
+    }
+
+
+def _write_config(tmp_path: Path, cfg: dict) -> Path:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.dump(cfg), encoding="utf-8")
+    return config_path
+
+
+def _copy_fixture(cfg: dict, fixture_name: str) -> None:
+    dest = Path(cfg["importer"]["imports_dir"]) / fixture_name
+    shutil.copy(FIXTURES / fixture_name, dest)
+
+
+def _copy_fixture_and_import(cfg: dict, config_path: Path, fixture_name: str = "chatgpt_export.json") -> None:
+    _copy_fixture(cfg, fixture_name)
+    result = CliRunner().invoke(main, ["--config", str(config_path), "import"])
+    assert result.exit_code == 0, result.output
+
+
+def _write_sensitive_chatgpt_export(cfg: dict) -> Path:
+    dest = Path(cfg["importer"]["imports_dir"]) / "sensitive_chatgpt_export.json"
+    data = [
+        {
+            "id": "sensitive-001",
+            "title": "Sensitive Token",
+            "create_time": 1700000000.0,
+            "mapping": {
+                "root": {
+                    "id": "root",
+                    "message": None,
+                    "parent": None,
+                    "children": ["user"],
+                },
+                "user": {
+                    "id": "user",
+                    "message": {
+                        "id": "user",
+                        "author": {"role": "user"},
+                        "create_time": 1700000010.0,
+                        "content": {
+                            "content_type": "text",
+                            "parts": ["Please use api_key=myverylongsecretvalue123"],
+                        },
+                    },
+                    "parent": "root",
+                    "children": ["assistant"],
+                },
+                "assistant": {
+                    "id": "assistant",
+                    "message": {
+                        "id": "assistant",
+                        "author": {"role": "assistant"},
+                        "create_time": 1700000020.0,
+                        "content": {
+                            "content_type": "text",
+                            "parts": ["I will not expose secrets."],
+                        },
+                    },
+                    "parent": "user",
+                    "children": [],
+                },
+            },
+            "current_node": "assistant",
+        }
+    ]
+    dest.write_text(json.dumps(data), encoding="utf-8")
+    return dest
+
+
+def _write_raw_chat_note(cfg: dict, name: str, *, status: str = "unprocessed") -> Path:
+    raw_dir = Path(cfg["obsidian"]["vault_path"]) / cfg["obsidian"]["raw_notes_dir"]
+    dest = raw_dir / "ChatGPT" / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(
+        f"""---
+type: ai-chat-raw
+source: ChatGPT
+source_id: {Path(name).stem}
+title: Raw Chat {Path(name).stem}
+created: 2026-06-20
+imported_at: 2026-06-20 23:00
+status: {status}
+summary_note:
+sensitivity: unknown
+tags:
+  - ai-chat
+  - raw
+---
+
+# Raw Chat {Path(name).stem}
+
+**User:** Please summarize this raw chat.
+
+**Assistant:** Use the secondbrain agent process command.
+""",
+        encoding="utf-8",
+    )
+    return dest
+
+
+class TestScan:
+    def test_empty_imports_dir(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "scan"])
+        assert result.exit_code == 0
+        assert "No recognized export files found" in result.output
+
+    def test_detects_chatgpt_export(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "chatgpt_export.json")
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "scan"])
+        assert result.exit_code == 0
+        assert "chatgpt" in result.output
+        assert "chatgpt_export.json" in result.output
+
+    def test_detects_chatgpt_export_in_subdirectory(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        nested_dir = Path(cfg["importer"]["imports_dir"]) / "chatgpt" / "2026-06-02"
+        nested_dir.mkdir(parents=True)
+        shutil.copy(FIXTURES / "chatgpt_export.json", nested_dir / "conversations.json")
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "scan"])
+        assert result.exit_code == 0
+        assert "chatgpt" in result.output
+        assert "chatgpt/2026-06-02/conversations.json" in result.output
+
+    def test_detects_claude_export(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "claude_export.json")
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "scan"])
+        assert result.exit_code == 0
+        assert "claude" in result.output
+
+    def test_conversation_count_in_output(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "chatgpt_export.json")
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "scan"])
+        assert result.exit_code == 0
+        assert "conversation" in result.output
+
+    def test_missing_imports_dir(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["importer"]["imports_dir"] = str(tmp_path / "nonexistent")
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "scan"])
+        assert result.exit_code != 0
+        assert "not found" in result.output
+
+    def test_missing_config_file(self, tmp_path):
+        result = CliRunner().invoke(main, ["--config", str(tmp_path / "missing.yaml"), "scan"])
+        assert result.exit_code != 0
+        assert "not found" in result.output
+
+
+class TestImport:
+    def test_dry_run_no_files_written(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "chatgpt_export.json")
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "import", "--dry-run"])
+        assert result.exit_code == 0
+        assert "would import" in result.output
+        raw_dir = Path(cfg["obsidian"]["vault_path"]) / "raw"
+        assert not raw_dir.exists() or list(raw_dir.glob("*.md")) == []
+
+    def test_dry_run_no_manifest_written(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "chatgpt_export.json")
+
+        CliRunner().invoke(main, ["--config", str(config_path), "import", "--dry-run"])
+        assert not Path(cfg["importer"]["manifest_path"]).exists()
+
+    def test_import_reads_export_in_subdirectory(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        nested_dir = Path(cfg["importer"]["imports_dir"]) / "chatgpt" / "2026-06-02"
+        nested_dir.mkdir(parents=True)
+        shutil.copy(FIXTURES / "chatgpt_export.json", nested_dir / "conversations.json")
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "import", "--dry-run"])
+        assert result.exit_code == 0
+        assert "Found chatgpt export: chatgpt/2026-06-02/conversations.json" in result.output
+        assert "would import" in result.output
+
+    def test_import_writes_raw_notes(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "chatgpt_export.json")
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "import"])
+        assert result.exit_code == 0
+        raw_dir = Path(cfg["obsidian"]["vault_path"]) / "raw"
+        md_files = list(raw_dir.glob("*.md"))
+        assert len(md_files) > 0
+
+    def test_import_updates_manifest(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "chatgpt_export.json")
+
+        CliRunner().invoke(main, ["--config", str(config_path), "import"])
+        manifest_path = Path(cfg["importer"]["manifest_path"])
+        assert manifest_path.exists()
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert len(data["entries"]) > 0
+
+    def test_import_skips_duplicates(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "chatgpt_export.json")
+
+        runner = CliRunner()
+        runner.invoke(main, ["--config", str(config_path), "import"])
+        result = runner.invoke(main, ["--config", str(config_path), "import"])
+        assert result.exit_code == 0
+        assert "skip" in result.output
+
+    def test_import_count_in_output(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "chatgpt_export.json")
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "import"])
+        assert result.exit_code == 0
+        assert "imported" in result.output
+
+    def test_import_empty_dir(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "import"])
+        assert result.exit_code == 0
+        assert "No recognized export files found" in result.output
+
+    def test_import_claude_export(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "claude_export.json")
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "import"])
+        assert result.exit_code == 0
+        raw_dir = Path(cfg["obsidian"]["vault_path"]) / "raw"
+        assert len(list(raw_dir.glob("*.md"))) > 0
+
+    def test_import_missing_imports_dir(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["importer"]["imports_dir"] = str(tmp_path / "nonexistent")
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "import"])
+        assert result.exit_code != 0
+        assert "not found" in result.output
+
+
+class TestProcess:
+    _mock_summary = (
+        "## 핵심 요약\nTest summary.\n\n"
+        "## 중요한 인사이트\n- Insight A\n\n"
+        "## 장기 지식 후보\n- Topic A\n\n"
+        "## Permanent Note 후보\n없음"
+    )
+
+    def test_process_creates_summary_notes(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        with patch("secondbrain_agent.cli.OpenAIProvider") as MockProvider:
+            mock_instance = MagicMock()
+            mock_instance.complete.return_value = self._mock_summary
+            MockProvider.return_value = mock_instance
+
+            result = CliRunner().invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+
+        assert result.exit_code == 0, result.output
+        summaries_dir = Path(cfg["obsidian"]["vault_path"]) / "summaries"
+        assert len(list(summaries_dir.glob("*.md"))) > 0
+
+    def test_process_summary_note_has_required_sections(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        with patch("secondbrain_agent.cli.OpenAIProvider") as MockProvider:
+            mock_instance = MagicMock()
+            mock_instance.complete.return_value = self._mock_summary
+            MockProvider.return_value = mock_instance
+
+            CliRunner().invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+
+        summaries_dir = Path(cfg["obsidian"]["vault_path"]) / "summaries"
+        for md_file in summaries_dir.glob("*.md"):
+            content = md_file.read_text(encoding="utf-8")
+            assert "## 핵심 요약" in content
+            assert "type: ai-chat-summary" in content
+
+    def test_process_skips_existing_summaries(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        runner = CliRunner()
+        with patch("secondbrain_agent.cli.OpenAIProvider") as MockProvider:
+            mock_instance = MagicMock()
+            mock_instance.complete.return_value = self._mock_summary
+            MockProvider.return_value = mock_instance
+
+            runner.invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+            first_call_count = mock_instance.complete.call_count
+
+            result = runner.invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+
+        assert result.exit_code == 0
+        assert "No unprocessed raw chat notes found" in result.output
+        assert mock_instance.complete.call_count == first_call_count
+
+    def test_process_updates_raw_note_status_and_link_idempotently(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "chatgpt_export.json")
+
+        runner = CliRunner()
+        import_result = runner.invoke(main, ["--config", str(config_path), "import"])
+        assert import_result.exit_code == 0, import_result.output
+
+        with patch("secondbrain_agent.cli.OpenAIProvider") as MockProvider:
+            mock_instance = MagicMock()
+            mock_instance.complete.return_value = self._mock_summary
+            MockProvider.return_value = mock_instance
+
+            first_process = runner.invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+            second_process = runner.invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+
+        assert first_process.exit_code == 0, first_process.output
+        assert second_process.exit_code == 0, second_process.output
+        assert "No unprocessed raw chat notes found" in second_process.output
+
+        raw_files = list((Path(cfg["obsidian"]["vault_path"]) / "raw").glob("*.md"))
+        summary_files = list((Path(cfg["obsidian"]["vault_path"]) / "summaries").glob("*.md"))
+        assert len(summary_files) == len(raw_files)
+
+        raw_content = raw_files[0].read_text(encoding="utf-8")
+        assert "status: processed" in raw_content
+        assert "summary_note: '[[chatgpt_conv-001_summary]]'" in raw_content
+        assert "processed_at:" in raw_content
+        assert "sensitivity: low" in raw_content
+
+    def test_process_requires_api_key(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process"],
+            env={"OPENAI_API_KEY": ""},
+        )
+        assert result.exit_code != 0
+        assert "OPENAI_API_KEY" in result.output
+
+    def test_process_no_export_files(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process"],
+            env={"OPENAI_API_KEY": "test-key"},
+        )
+        assert result.exit_code == 0
+        assert "No unprocessed raw chat notes found" in result.output
+
+    def test_process_missing_imports_dir(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["importer"]["imports_dir"] = str(tmp_path / "nonexistent")
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process"],
+            env={"OPENAI_API_KEY": "test-key"},
+        )
+        assert result.exit_code == 0
+        assert "No unprocessed raw chat notes found" in result.output
+
+    def test_process_routes_sensitive_conversation_to_needs_review(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["privacy"] = {
+            "skip_if_sensitive": True,
+            "needs_review_dir": "needs_review",
+            "sensitive_keywords": [],
+        }
+        config_path = _write_config(tmp_path, cfg)
+        _write_sensitive_chatgpt_export(cfg)
+
+        runner = CliRunner()
+        import_result = runner.invoke(main, ["--config", str(config_path), "import"])
+        assert import_result.exit_code == 0, import_result.output
+
+        with patch("secondbrain_agent.cli.OpenAIProvider") as MockProvider:
+            mock_instance = MagicMock()
+            mock_instance.complete.return_value = self._mock_summary
+            MockProvider.return_value = mock_instance
+
+            result = runner.invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "needs review" in result.output
+        assert "1 review-required" in result.output
+        assert mock_instance.complete.call_count == 0
+
+        review_files = list((Path(cfg["obsidian"]["vault_path"]) / "needs_review").glob("*.md"))
+        assert len(review_files) == 1
+        review_content = review_files[0].read_text(encoding="utf-8")
+        assert "source_file:" in review_content
+        assert "detected_sensitivity: high" in review_content
+        assert "## Recommended Action" in review_content
+
+        raw_files = list((Path(cfg["obsidian"]["vault_path"]) / "raw").glob("*.md"))
+        raw_content = raw_files[0].read_text(encoding="utf-8")
+        assert "status: needs_review" in raw_content
+        assert "needs_review_note: '[[chatgpt_sensitive-001_needs_review]]'" in raw_content
+
+    def test_process_routes_llm_failures_to_needs_review(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["privacy"] = {
+            "skip_if_sensitive": True,
+            "needs_review_dir": "needs_review",
+            "sensitive_keywords": [],
+        }
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        with patch("secondbrain_agent.cli.OpenAIProvider") as MockProvider:
+            mock_instance = MagicMock()
+            mock_instance.complete.side_effect = RuntimeError("provider unavailable")
+            MockProvider.return_value = mock_instance
+
+            result = CliRunner().invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "2 failed" in result.output
+        assert "0 review-required" in result.output
+        review_files = list((Path(cfg["obsidian"]["vault_path"]) / "needs_review").glob("*.md"))
+        assert len(review_files) == 2
+        review_content = review_files[0].read_text(encoding="utf-8")
+        assert "Processing failed: provider unavailable" in review_content
+
+    def test_sensitive_conversation_is_masked_when_not_skipped(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["privacy"] = {
+            "skip_if_sensitive": False,
+            "needs_review_dir": "needs_review",
+            "sensitive_keywords": [],
+        }
+        config_path = _write_config(tmp_path, cfg)
+        _write_sensitive_chatgpt_export(cfg)
+        import_result = CliRunner().invoke(main, ["--config", str(config_path), "import"])
+        assert import_result.exit_code == 0, import_result.output
+
+        with patch("secondbrain_agent.cli.OpenAIProvider") as MockProvider:
+            mock_instance = MagicMock()
+            mock_instance.complete.return_value = self._mock_summary
+            MockProvider.return_value = mock_instance
+
+            result = CliRunner().invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+
+        assert result.exit_code == 0, result.output
+        prompt = mock_instance.complete.call_args.args[0]
+        assert "myverylongsecretvalue123" not in prompt
+        assert "***MASKED***" in prompt
+
+    def test_process_reads_unprocessed_raw_notes_first(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        raw_note = _write_raw_chat_note(cfg, "chatgpt_raw_001.md")
+
+        with patch("secondbrain_agent.cli.OpenAIProvider") as MockProvider:
+            mock_instance = MagicMock()
+            mock_instance.complete.side_effect = [
+                self._mock_summary,
+                '[{"text": "Review generated summary", "source": "user", "priority": "medium", "due_date": null}]',
+                '{"project": "unknown", "area": "unknown", "tags": ["raw-chat"], "note_type": "summary", "permanent_candidate": false, "sensitivity": "low", "confidence": 0.8, "rationale": "Raw chat summary."}',
+            ]
+            MockProvider.return_value = mock_instance
+
+            result = CliRunner().invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+
+        assert result.exit_code == 0, result.output
+        summaries_dir = Path(cfg["obsidian"]["vault_path"]) / "summaries"
+        summary_files = list(summaries_dir.glob("*.md"))
+        assert len(summary_files) == 1
+        summary_content = summary_files[0].read_text(encoding="utf-8")
+        assert "type: ai-chat-summary" in summary_content
+        assert "- [ ] Review generated summary" in summary_content
+        raw_content = raw_note.read_text(encoding="utf-8")
+        assert "status: processed" in raw_content
+        assert "summary_note: '[[ChatGPT_chatgpt_raw_001_summary]]'" in raw_content
+
+    def test_process_limit_applies_to_raw_notes(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _write_raw_chat_note(cfg, "chatgpt_raw_001.md")
+        _write_raw_chat_note(cfg, "chatgpt_raw_002.md")
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process", "--limit", "1", "--dry-run"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert result.output.count("[would summarize]") == 1
+        assert "Raw Chat chatgpt_raw_001" in result.output
+        assert "Raw Chat chatgpt_raw_002" not in result.output
+
+
+class TestProcessDryRun:
+    """Tests for process --dry-run: no files written, correct preview output."""
+
+    _mock_summary = (
+        "## 핵심 요약\nTest summary.\n\n"
+        "## 중요한 인사이트\n- Insight A\n\n"
+        "## 장기 지식 후보\n- Topic A\n\n"
+        "## Permanent Note 후보\n없음"
+    )
+
+    def test_dry_run_no_summary_files_written(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process", "--dry-run"],
+        )
+
+        assert result.exit_code == 0, result.output
+        summaries_dir = Path(cfg["obsidian"]["vault_path"]) / "summaries"
+        assert not summaries_dir.exists() or list(summaries_dir.glob("*.md")) == []
+
+    def test_dry_run_no_raw_note_updates(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture(cfg, "chatgpt_export.json")
+
+        runner = CliRunner()
+        runner.invoke(main, ["--config", str(config_path), "import"])
+        raw_dir = Path(cfg["obsidian"]["vault_path"]) / "raw"
+        raw_file = next(raw_dir.glob("*.md"))
+        original_content = raw_file.read_text(encoding="utf-8")
+
+        runner.invoke(main, ["--config", str(config_path), "process", "--dry-run"])
+
+        assert raw_file.read_text(encoding="utf-8") == original_content
+
+    def test_dry_run_no_report_written(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        vault_path = Path(cfg["obsidian"]["vault_path"])
+        CliRunner().invoke(main, ["--config", str(config_path), "process", "--dry-run"])
+
+        logs_dir = vault_path / "_Agent" / "logs"
+        assert not logs_dir.exists() or list(logs_dir.glob("*.md")) == []
+
+    def test_dry_run_shows_planned_summary_path(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process", "--dry-run"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "would summarize" in result.output
+        assert "_summary.md" in result.output
+
+    def test_dry_run_shows_sensitivity_status(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process", "--dry-run"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "sensitivity:" in result.output
+
+    def test_dry_run_shows_review_planned_path_for_sensitive(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["privacy"] = {
+            "skip_if_sensitive": True,
+            "needs_review_dir": "needs_review",
+            "sensitive_keywords": [],
+        }
+        config_path = _write_config(tmp_path, cfg)
+        _write_sensitive_chatgpt_export(cfg)
+        import_result = CliRunner().invoke(main, ["--config", str(config_path), "import"])
+        assert import_result.exit_code == 0, import_result.output
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process", "--dry-run"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "would review" in result.output
+        assert "_needs_review.md" in result.output
+
+    def test_dry_run_no_needs_review_files_written(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["privacy"] = {
+            "skip_if_sensitive": True,
+            "needs_review_dir": "needs_review",
+            "sensitive_keywords": [],
+        }
+        config_path = _write_config(tmp_path, cfg)
+        _write_sensitive_chatgpt_export(cfg)
+        import_result = CliRunner().invoke(main, ["--config", str(config_path), "import"])
+        assert import_result.exit_code == 0, import_result.output
+
+        CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process", "--dry-run"],
+        )
+
+        vault_path = Path(cfg["obsidian"]["vault_path"])
+        review_dir = vault_path / "needs_review"
+        assert not review_dir.exists() or list(review_dir.glob("*.md")) == []
+
+    def test_dry_run_does_not_require_api_key(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process", "--dry-run"],
+            env={"OPENAI_API_KEY": ""},
+        )
+
+        assert result.exit_code == 0, result.output
+
+    def test_dry_run_shows_count_summary(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "process", "--dry-run"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "No files written" in result.output
+
+    def test_dry_run_no_llm_calls(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+        _copy_fixture_and_import(cfg, config_path)
+
+        with patch("secondbrain_agent.cli.OpenAIProvider") as MockProvider:
+            mock_instance = MagicMock()
+            mock_instance.complete.return_value = self._mock_summary
+            MockProvider.return_value = mock_instance
+
+            CliRunner().invoke(
+                main,
+                ["--config", str(config_path), "process", "--dry-run"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+
+        assert MockProvider.call_count == 0
+
+
+class TestSynthesizeDryRun:
+    """Tests for synthesize --dry-run: shows source notes and planned path, no files written."""
+
+    def _make_vault(self, tmp_path: Path) -> tuple[dict, Path]:
+        cfg = _make_config(tmp_path)
+        vault_path = Path(cfg["obsidian"]["vault_path"])
+        notes_dir = vault_path / "notes"
+        notes_dir.mkdir(parents=True)
+        (notes_dir / "note_a.md").write_text(
+            "---\ntitle: Note A\n---\n\nPython is a programming language.", encoding="utf-8"
+        )
+        cfg["search"] = {"allowed_dirs": ["notes"], "excluded_dirs": []}
+        cfg["synthesize"] = {"syntheses_dir": "syntheses"}
+        return cfg, vault_path
+
+    def test_dry_run_no_synthesis_file_written(self, tmp_path):
+        cfg, vault_path = self._make_vault(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+
+        CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "synthesize", "--dry-run", "Python"],
+            env={"OPENAI_API_KEY": "test-key"},
+        )
+
+        syntheses_dir = vault_path / "syntheses"
+        assert not syntheses_dir.exists() or list(syntheses_dir.glob("*.md")) == []
+
+    def test_dry_run_shows_source_notes(self, tmp_path):
+        cfg, vault_path = self._make_vault(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "synthesize", "--dry-run", "Python"],
+            env={"OPENAI_API_KEY": "test-key"},
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Note A" in result.output
+
+    def test_dry_run_shows_planned_output_path(self, tmp_path):
+        cfg, vault_path = self._make_vault(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "synthesize", "--dry-run", "Python"],
+            env={"OPENAI_API_KEY": "test-key"},
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "syntheses" in result.output
+
+    def test_dry_run_no_llm_calls(self, tmp_path):
+        cfg, vault_path = self._make_vault(tmp_path)
+        config_path = _write_config(tmp_path, cfg)
+
+        with patch("secondbrain_agent.cli.OpenAIProvider") as MockProvider:
+            mock_instance = MagicMock()
+            MockProvider.return_value = mock_instance
+
+            CliRunner().invoke(
+                main,
+                ["--config", str(config_path), "synthesize", "--dry-run", "Python"],
+                env={"OPENAI_API_KEY": "test-key"},
+            )
+
+        assert mock_instance.complete.call_count == 0

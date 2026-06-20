@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "secondbrain-agent"
+version = "0.1.0"
+description = "Import AI conversations into Obsidian as structured notes"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0",
+    "openai>=1.0",
+    "click>=8.1",
+]
+
+[project.scripts]
+secondbrain = "secondbrain_agent.cli:main"
+secondbrain-agent = "secondbrain_agent.cli:main"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+# Disable ROS pytest plugins that conflict when running outside a ROS environment
+addopts = "-p no:launch_testing -p no:launch_ros --ignore=tests/test_ralph_runner.py"
+
+[tool.setuptools.packages.find]
+where = ["src"]

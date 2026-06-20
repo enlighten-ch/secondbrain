@@ -1,0 +1,144 @@
+# Ralph Progress Log
+Started: Sun May 31 10:04:32 PM KST 2026
+---
+
+## Codebase Patterns
+- Use `.venv/bin/pytest` (not system pytest) — system pytest has conflicting ROS entry points
+- pyproject.toml must include `addopts = "-p no:launch_testing -p no:launch_ros"` to suppress ROS pytest plugin errors
+- Use `setuptools.build_meta` (not `setuptools.backends.legacy:build`) — legacy backend not available in this environment
+- Package layout: `src/secondbrain_agent/` with `src` as packages root in pyproject.toml
+- Importers live in `src/secondbrain_agent/importers/` as a subpackage; add `__init__.py` when creating the directory
+- ChatGPT export: messages are a tree (mapping dict); traverse parent pointers from `current_node` to root, then reverse for chronological order
+- Test fixtures live in `tests/fixtures/` — use `Path(__file__).parent / "fixtures" / "filename"` to reference them
+- Claude export: flat `chat_messages` list (already ordered), ISO datetime strings, `uuid` field, sender `"human"` maps to role `"user"`
+- LLM abstraction: `LLMProvider` ABC with single `complete(prompt) -> str` method; `OpenAIProvider` lazy-inits `openai.OpenAI` on first call; tests use `MockProvider` that records calls
+- Summary notes: frontmatter includes `note_type: summary`; LLM prompt requests `## Summary`, `## Key Topics`, `## Insights` sections; summary filename appended with `_summary`
+- CLI: use `@main.command(name="import")` to alias `import_cmd` since `import` is a Python keyword; use `CliRunner(env={"KEY": "val"})` in tests to set env vars for a single invocation
+- Format detection: peek at first element of JSON array — `"mapping"` key → ChatGPT, `"chat_messages"` key → Claude; avoids fragile filename-based detection
+- `patch("secondbrain_agent.cli.OpenAIProvider")` patches the name in the cli module namespace so CLI uses the mock without touching the real class
+
+---
+
+## 2026-05-31 - S001
+- Created Python project scaffold from scratch (git init, branch `ralph/secondbrain-agent-mvp`)
+- Files created:
+  - `pyproject.toml` — build config, deps (pyyaml, openai, click, dotenv), pytest config
+  - `src/secondbrain_agent/__init__.py` — package root with `__version__`
+  - `tests/__init__.py`, `tests/test_package.py` — basic import smoke test
+  - `README.md` — setup and CLI usage documentation
+  - `config.example.yaml` — full config template with comments
+  - `.env.example` — API key template
+  - `.gitignore` — ignores .env, config.yaml, pycache, venv, etc.
+- **Learnings for future iterations:**
+  - ROS jazzy is installed globally and registers a broken `launch_testing` pytest11 entry point (missing `lark`). Must add `-p no:launch_testing -p no:launch_ros` to pytest addopts or run with those flags explicitly.
+  - `setuptools.backends.legacy:build` is not available; use `setuptools.build_meta`.
+  - venv created at `.venv/` — use `.venv/bin/pytest` for all test runs.
+---
+
+## 2026-05-31 - S003
+- Implemented Obsidian raw note writer in `src/secondbrain_agent/obsidian_writer.py`
+- `safe_filename()`: strips unsafe filesystem chars, collapses dashes/spaces, truncates at 100 chars
+- `conversation_filename()`: deterministic `.md` filename from `{source}_{source_id}`
+- `render_frontmatter()`: YAML block with source, source_id, title, created_at, message_count
+- `render_messages()`: formats each message as `**Role:** content`
+- `render_note()`: combines frontmatter + H1 title + messages into full Markdown
+- `write_note()`: writes note to output dir (creates dirs as needed), returns output path
+- Files created: `src/secondbrain_agent/obsidian_writer.py`, `tests/test_obsidian_writer.py` (21 tests, all pass)
+- **Learnings for future iterations:**
+  - `re.compile` patterns at module level for reuse (no runtime cost per call)
+  - `tmp_path` pytest fixture provides an isolated temporary dir — ideal for file I/O tests
+  - `Path.mkdir(parents=True, exist_ok=True)` is idiomatic for ensuring output dirs exist
+---
+
+## 2026-05-31 - S002
+- Implemented `Message` and `Conversation` dataclasses in `src/secondbrain_agent/models.py`
+- Both models have `to_dict` / `from_dict` for serialization; `Conversation` also has `to_json` / `from_json`
+- Files created: `src/secondbrain_agent/models.py`, `tests/test_models.py` (10 tests, all pass)
+- **Learnings for future iterations:**
+  - `from __future__ import annotations` needed for `list[Message]` type hints in Python 3.11+
+  - `field(default_factory=list)` required for mutable default on `messages`; plain `= []` raises dataclass error
+  - `datetime.fromisoformat` handles ISO strings produced by `.isoformat()`; supports tz-aware and naive datetimes
+---
+
+## 2026-05-31 - S004
+- Implemented import manifest in `src/secondbrain_agent/manifest.py`
+- `ManifestEntry` dataclass: source, source_id, content_hash, output_path, imported_at — with `to_dict`/`from_dict`
+- `conversation_hash()`: SHA-256 of `conv.to_json()` for stable content fingerprinting
+- `ImportManifest`: loads/saves JSON manifest; `is_imported()` checks source+id AND hash match; `record()` upserts entry; `get()` for lookup; `all_entries()` for iteration
+- Deduplication logic: `is_imported()` returns True only when both identity (source+source_id) AND content hash match — so modified conversations are re-imported
+- Files created: `src/secondbrain_agent/manifest.py`, `tests/test_manifest.py` (17 tests, all pass)
+- **Learnings for future iterations:**
+  - Manifest is keyed by `{source}:{source_id}` to support same source_id across different platforms
+  - `ImportManifest` does not auto-save — callers must call `.save()` explicitly after all imports
+  - `conversation_hash()` uses `conv.to_json()` which serializes all fields including messages; any field change triggers re-import
+---
+
+## 2026-05-31 - S005
+- Implemented ChatGPT export importer in `src/secondbrain_agent/importers/chatgpt.py`
+- `_ordered_nodes()`: walks parent pointers from `current_node` back to root, reverses for chronological order
+- `_extract_text()`: joins string parts from `content.parts`, skipping non-string items (images, etc.)
+- `_unix_to_dt()`: converts Unix float timestamps to tz-aware datetimes; None → epoch
+- `parse_conversation()`: filters to user/assistant roles only, skips empty content, returns `Conversation`
+- `parse_export()`: reads a `conversations.json` file and returns list of `Conversation` objects
+- Files created:
+  - `src/secondbrain_agent/importers/__init__.py` — package init
+  - `src/secondbrain_agent/importers/chatgpt.py` — importer
+  - `tests/fixtures/chatgpt_export.json` — realistic 2-conversation fixture with system msg, multi-part content, null timestamps
+  - `tests/test_chatgpt_importer.py` — 23 tests, all pass
+- **Learnings for future iterations:**
+  - ChatGPT mapping is a tree, not a list — always traverse via parent pointers, not children order
+  - System/tool messages must be filtered out (only "user" and "assistant" roles kept)
+  - `content.parts` can mix strings and dicts (images); filter with `isinstance(p, str)`
+  - `create_time` on individual messages can be `null` — treat as epoch 0, not an error
+---
+
+## 2026-05-31 - S006
+- Implemented Claude export importer in `src/secondbrain_agent/importers/claude.py`
+- `_iso_to_dt()`: converts ISO datetime strings to tz-aware datetimes; None/empty → epoch 0
+- `parse_conversation()`: maps `chat_messages` list (already ordered, no tree traversal); maps `sender: "human"` → `role: "user"`, `"assistant"` → `"assistant"`; filters unknown senders and empty text
+- `parse_export()`: reads a Claude export JSON file and returns list of `Conversation` objects
+- Files created:
+  - `src/secondbrain_agent/importers/claude.py` — importer (simpler than ChatGPT: flat list, ISO timestamps)
+  - `tests/fixtures/claude_export.json` — 2-conversation fixture with null title and null created_at
+  - `tests/test_claude_importer.py` — 21 tests, all pass
+- **Learnings for future iterations:**
+  - Claude export uses `uuid` (not `id`), `name` (not `title`), `chat_messages` (flat ordered list, not a mapping tree), ISO datetime strings (not Unix timestamps)
+  - Claude sender field is `"human"` for user messages — must map to `"user"` for the normalized schema
+  - Claude messages have no system role to filter — only "human" and "assistant" exist in practice; unknown senders are silently skipped via `_ROLE_MAP.get()`
+  - `created_at` on individual messages can be `null` — `_iso_to_dt(None)` returns epoch safely
+---
+
+## 2026-05-31 - S007
+- Implemented LLM provider abstraction in `src/secondbrain_agent/llm.py`
+  - `LLMProvider` ABC with single `complete(prompt: str) -> str` abstract method
+  - `OpenAIProvider(api_key, model)` — lazy-initializes `openai.OpenAI` on first call to avoid import-time API key requirement
+- Implemented conversation summarizer in `src/secondbrain_agent/summarizer.py`
+  - `_build_prompt()`: formats messages as `ROLE: content` lines; embeds in template requesting `## Summary`, `## Key Topics`, `## Insights` sections
+  - `summarize_conversation(conv, provider)`: calls `provider.complete(_build_prompt(conv))`
+  - `render_summary_note(conv, summary)`: YAML frontmatter with `note_type: summary`, H1 title with `(Summary)` suffix, summary body
+  - `write_summary_note(conv, summary, output_dir)`: writes `{source}_{source_id}_summary.md` via `safe_filename()`
+- Files created:
+  - `src/secondbrain_agent/llm.py` — provider interface + OpenAI impl
+  - `src/secondbrain_agent/summarizer.py` — summarizer and note rendering
+  - `tests/test_summarizer.py` — 30 tests using `MockProvider` (no real API calls), all pass
+- **Learnings for future iterations:**
+  - `LLMProvider` is an ABC — `MockProvider` in tests simply subclasses it; no patching/mocking needed
+  - Lazy import of `openai` inside `OpenAIProvider.complete()` means tests can import the module without an API key set
+  - Summary filename uses `safe_filename(f"{source}_{source_id}_summary")` — follows same pattern as raw note filenames
+  - `note_type: summary` frontmatter field distinguishes summary notes from raw notes in Obsidian queries
+---
+
+## 2026-05-31 - S008
+- Implemented CLI in `src/secondbrain_agent/cli.py` using Click
+  - `secondbrain scan`: detects ChatGPT/Claude exports in imports_dir by peeking at JSON structure (`"mapping"` key → chatgpt, `"chat_messages"` → claude)
+  - `secondbrain import [--dry-run]`: parses exports, writes raw notes, updates manifest; dry-run shows what would happen without writing
+  - `secondbrain process`: generates LLM summaries for all conversations; skips existing summary files
+- Files created:
+  - `src/secondbrain_agent/cli.py` — Click group with `import`, `process`, `scan` commands
+  - `tests/test_cli.py` — 21 tests using CliRunner; `process` tests patch `OpenAIProvider` to avoid real API calls
+- **Learnings for future iterations:**
+  - `import` is a Python keyword — name the function `import_cmd` and use `@main.command(name="import")` to expose it as `secondbrain import`
+  - CliRunner's `env` parameter sets env vars for the duration of that invocation; useful for testing API key presence/absence
+  - `process` detects existing summary files by checking if the `.md` path exists — no separate summary manifest needed
+  - Config is passed through Click context object (`ctx.obj["cfg"]`) from the `main` group to subcommands
+---

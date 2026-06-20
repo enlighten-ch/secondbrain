@@ -1,0 +1,314 @@
+{
+"branchName": "ralph/secondbrain-agent-knowledge-layer",
+"project": "secondbrain-agent",
+"phase": "Knowledge layer and Hermes-style second brain operations",
+"goal": "Extend the existing MVP into a Hermes-style Second Brain Agent that can safely process ChatGPT and Claude conversations, classify and summarize them, manage Obsidian notes, maintain durable memory and skills, and provide LLM-based search and synthesis over the knowledge base.",
+"nonGoals": [
+"Do not implement browser scraping for ChatGPT or Claude web UI.",
+"Do not require a local LLM.",
+"Do not require a vector database in the first pass unless explicitly scoped by a later story.",
+"Do not automatically modify final notes under 40_Permanent except 40_Permanent/Candidates.",
+"Do not send sensitive files or excluded folders to cloud LLM APIs.",
+"Do not delete raw chat files."
+],
+"globalAcceptanceCriteria": [
+"All new behavior must be covered by unit tests or integration tests where practical.",
+"All cloud LLM calls must be behind an abstraction layer and mockable in tests.",
+"All write operations must stay inside configured project or Obsidian vault directories.",
+"All generated Obsidian notes must include YAML frontmatter.",
+"All import and process operations must be idempotent.",
+"All sensitive or uncertain cases must be routed to a review workflow rather than silently processed.",
+"progress.md must be updated after each Ralph iteration with selected story, files changed, tests run, errors, decisions, and next steps."
+],
+"userStories": [
+{
+"id": "S001",
+"priority": 1,
+"title": "Create Python project scaffold",
+"description": "Create package structure, pyproject.toml, README, config examples, imports folders, and tests directory.",
+"acceptanceCriteria": [
+"Project has src/secondbrain_agent package",
+"pytest can run",
+"README explains setup",
+"config.example.yaml and .env.example exist"
+],
+"passes": true
+},
+{
+"id": "S002",
+"priority": 2,
+"title": "Implement normalized conversation schema",
+"description": "Create Conversation and Message models shared by ChatGPT, Claude, and manual importers.",
+"acceptanceCriteria": [
+"Conversation has source, source_id, title, created_at, messages",
+"Message has role, content, created_at",
+"Unit tests cover serialization"
+],
+"passes": true
+},
+{
+"id": "S003",
+"priority": 3,
+"title": "Implement Obsidian raw note writer",
+"description": "Write normalized conversations as Markdown raw notes with YAML frontmatter.",
+"acceptanceCriteria": [
+"Generated Markdown includes frontmatter",
+"Generated Markdown includes all messages",
+"Filename is deterministic and safe",
+"Unit tests pass"
+],
+"passes": true
+},
+{
+"id": "S004",
+"priority": 4,
+"title": "Implement import manifest",
+"description": "Track imported source IDs and content hashes to prevent duplicate imports.",
+"acceptanceCriteria": [
+"Manifest stores source platform, source_id, hash, output path",
+"Re-running import does not duplicate notes",
+"Unit tests pass"
+],
+"passes": true
+},
+{
+"id": "S005",
+"priority": 5,
+"title": "Implement ChatGPT export importer",
+"description": "Parse ChatGPT export conversations.json into normalized Conversation objects.",
+"acceptanceCriteria": [
+"Fixture ChatGPT export can be parsed",
+"User and assistant messages are preserved",
+"Unit tests pass"
+],
+"passes": true
+},
+{
+"id": "S006",
+"priority": 6,
+"title": "Implement Claude export importer",
+"description": "Parse Claude export JSON into normalized Conversation objects.",
+"acceptanceCriteria": [
+"Fixture Claude export can be parsed",
+"User and assistant messages are preserved",
+"Unit tests pass"
+],
+"passes": true
+},
+{
+"id": "S007",
+"priority": 7,
+"title": "Implement cloud LLM summarizer abstraction",
+"description": "Create LLMProvider interface and OpenAIProvider implementation for summary generation.",
+"acceptanceCriteria": [
+"LLM calls are behind provider abstraction",
+"Tests use mock provider, not real API",
+"Summary note contains required sections"
+],
+"passes": true
+},
+{
+"id": "S008",
+"priority": 8,
+"title": "Implement CLI",
+"description": "Create CLI commands for import, process, scan, and dry-run.",
+"acceptanceCriteria": [
+"import --dry-run works",
+"import writes raw notes",
+"process creates summary notes",
+"README documents commands"
+],
+"passes": true
+},
+{
+"id": "S009",
+"priority": 9,
+"title": "Implement privacy and sensitivity filter",
+"description": "Detect and mask sensitive information before sending raw conversation content to a cloud LLM. Sensitive conversations should be routed to Needs_Review instead of being processed automatically when configured.",
+"acceptanceCriteria": [
+"Privacy filter masks likely API keys, tokens, passwords, private keys, credentials, and common secret patterns",
+"Privacy filter detects configured sensitive keywords from config.yaml",
+"skip_if_sensitive=true prevents LLM processing for high-sensitivity conversations",
+"Skipped conversations produce a Needs_Review note with reason",
+"Unit tests cover masking, sensitivity detection, and skip behavior"
+],
+"passes": false
+},
+{
+"id": "S010",
+"priority": 10,
+"title": "Implement structured classification model",
+"description": "Create a structured classification result schema for project, area, tags, note_type, permanent_candidate, sensitivity, confidence, and rationale.",
+"acceptanceCriteria": [
+"Classification model validates project, area, tags, note_type, permanent_candidate, sensitivity, confidence, and rationale",
+"Classifier accepts configured projects, areas, and note_types from config.yaml",
+"Malformed LLM JSON falls back to safe default classification",
+"Unit tests cover valid classification, invalid classification, and fallback behavior"
+],
+"passes": false
+},
+{
+"id": "S011",
+"priority": 11,
+"title": "Implement action item extractor",
+"description": "Extract actionable tasks from AI chat summaries and store them in a structured format suitable for Obsidian checkboxes.",
+"acceptanceCriteria": [
+"Action items are returned as structured objects with text, source, priority, and optional due date",
+"Generated summary notes include action items as Markdown checkboxes",
+"Extractor works with mock LLM responses in tests",
+"Fallback behavior returns an empty action list when extraction fails"
+],
+"passes": false
+},
+{
+"id": "S012",
+"priority": 12,
+"title": "Improve summary note template",
+"description": "Enhance summary notes to include summary, insights, action items, project linkage, long-term knowledge candidates, permanent note candidates, sensitivity, and source backlinks.",
+"acceptanceCriteria": [
+"Summary note frontmatter includes type, source, source_platform, source_id, created, status, project, area, tags, permanent_candidate, sensitivity, and confidence",
+"Summary note body includes 핵심 요약, 중요한 인사이트, 실행할 일, 프로젝트 연결, 장기 지식 후보, Permanent Note 후보, and 원본 링크",
+"Summary note links back to the raw note using Obsidian wikilink format",
+"Unit tests verify frontmatter and required body sections"
+],
+"passes": false
+},
+{
+"id": "S013",
+"priority": 13,
+"title": "Implement raw-summary bidirectional linking and status update",
+"description": "After processing a raw chat note, update the raw note frontmatter with processed status, summary_note path, processed_at timestamp, and sensitivity.",
+"acceptanceCriteria": [
+"Processed raw note status changes from unprocessed to processed",
+"Raw note frontmatter includes summary_note wikilink",
+"Raw note frontmatter includes processed_at timestamp",
+"Re-running process does not create duplicate summaries",
+"Unit tests cover status update and idempotency"
+],
+"passes": false
+},
+{
+"id": "S014",
+"priority": 14,
+"title": "Implement Needs_Review workflow",
+"description": "Create a review workflow for sensitive, failed, uncertain, or malformed conversations that should not be automatically summarized or classified.",
+"acceptanceCriteria": [
+"Needs_Review notes are written to configured 00_Inbox/AI_Chats/Needs_Review directory",
+"Review note includes source file, reason, detected sensitivity, and recommended manual action",
+"Processing state records skipped or review-required conversations",
+"CLI reports number of processed, skipped, failed, and review-required notes"
+],
+"passes": false
+},
+{
+"id": "S015",
+"priority": 15,
+"title": "Implement Hermes-style memory files",
+"description": "Create and manage Hermes-style MEMORY.md, USER.md, and SKILLS.md files under the configured _Agent directory.",
+"acceptanceCriteria": [
+"MEMORY.md, USER.md, and SKILLS.md are created if missing",
+"Memory manager only writes durable, generalizable insights",
+"Memory manager avoids storing random one-off facts",
+"Memory manager avoids storing sensitive personal information by default",
+"Unit tests cover memory file creation and conservative update behavior"
+],
+"passes": false
+},
+{
+"id": "S016",
+"priority": 16,
+"title": "Implement skill registry for repeated workflows",
+"description": "Represent repeatable Second Brain workflows as skills, including summarize_ai_chat, classify_conversation, extract_action_items, create_permanent_candidate, and search_secondbrain.",
+"acceptanceCriteria": [
+"SKILLS.md contains documented skill entries with name, purpose, trigger, inputs, outputs, and procedure",
+"Skill registry can add or update a skill without duplicating entries",
+"Processing pipeline can reference skill names in logs and summaries",
+"Unit tests cover skill creation and update behavior"
+],
+"passes": false
+},
+{
+"id": "S017",
+"priority": 17,
+"title": "Implement Obsidian vault keyword search",
+"description": "Add a lightweight local search tool over the Obsidian vault using Markdown files and keyword matching. This is the first search layer before semantic RAG.",
+"acceptanceCriteria": [
+"Search scans configured allowed directories only",
+"Search excludes configured excluded directories and sensitive folders",
+"Search returns note path, title, matching snippet, and score",
+"CLI command search works with a text query",
+"Unit tests cover allowed and excluded directory behavior"
+],
+"passes": false
+},
+{
+"id": "S018",
+"priority": 18,
+"title": "Implement LLM-based knowledge synthesis from search results",
+"description": "Given a user query, search the Obsidian vault, select relevant notes, and use a cloud LLM to generate a grounded synthesis summary with source note links.",
+"acceptanceCriteria": [
+"CLI command synthesize accepts a query string",
+"Synthesis uses local search results as context",
+"Generated synthesis includes cited Obsidian wikilinks to source notes",
+"Synthesis can optionally be written to 30_Resources/Syntheses",
+"Tests mock the LLM provider and verify source links are preserved"
+],
+"passes": false
+},
+{
+"id": "S019",
+"priority": 19,
+"title": "Implement permanent note candidate generator",
+"description": "Generate candidate permanent notes from high-value summaries without modifying final 40_Permanent notes directly.",
+"acceptanceCriteria": [
+"Permanent note candidates are written only to 40_Permanent/Candidates",
+"Candidate note includes one-sentence thesis, core idea, supporting source links, and open questions",
+"Candidate generation only runs when permanent_candidate=true or explicitly requested",
+"Candidate note frontmatter includes status: candidate",
+"Unit tests verify path safety and template content"
+],
+"passes": false
+},
+{
+"id": "S020",
+"priority": 20,
+"title": "Implement processing report and detailed logs",
+"description": "Produce detailed processing reports for each run, including inputs, outputs, skipped files, errors, LLM usage metadata if available, and next recommended actions.",
+"acceptanceCriteria": [
+"Each CLI run writes a timestamped log file under _Agent/logs or local logs directory",
+"Report includes processed_count, skipped_count, failed_count, review_required_count, and output paths",
+"Report includes selected model/provider without exposing API keys",
+"README documents how to inspect logs and reports"
+],
+"passes": false
+},
+{
+"id": "S021",
+"priority": 21,
+"title": "Implement dry-run preview for process and synthesize",
+"description": "Extend dry-run behavior so the agent can preview what it would process, classify, summarize, write, or skip without modifying the Obsidian vault.",
+"acceptanceCriteria": [
+"process --dry-run does not write or modify any Obsidian files",
+"process --dry-run shows candidate raw notes, sensitivity status, and planned output paths",
+"synthesize --dry-run shows selected source notes and planned synthesis output path",
+"Unit tests verify no file modification occurs during dry-run"
+],
+"passes": false
+},
+{
+"id": "S022",
+"priority": 22,
+"title": "Update README and operating guide",
+"description": "Document the full workflow for importing, processing, reviewing, searching, synthesizing, and generating permanent note candidates.",
+"acceptanceCriteria": [
+"README explains ChatGPT import workflow",
+"README explains Claude import workflow",
+"README explains privacy and Needs_Review behavior",
+"README explains MEMORY.md, USER.md, and SKILLS.md roles",
+"README explains search and synthesize commands",
+"README includes recommended Ralph loop usage and safety checks"
+],
+"passes": false
+}
+]
+}

@@ -1,0 +1,394 @@
+# Secondbrain Agent
+
+Import AI conversations (ChatGPT, Claude) into your Obsidian vault as structured Markdown notes with AI-generated summaries, keyword search, knowledge synthesis, and durable agent memory.
+
+## Table of Contents
+
+- [Setup](#setup)
+- [ChatGPT Import Workflow](#chatgpt-import-workflow)
+- [Claude Import Workflow](#claude-import-workflow)
+- [Processing and Summarization](#processing-and-summarization)
+- [Privacy and Needs\_Review Behavior](#privacy-and-needs_review-behavior)
+- [Search and Synthesize](#search-and-synthesize)
+- [Permanent Note Candidates](#permanent-note-candidates)
+- [Agent Memory Files](#agent-memory-files-memorymd-usermd-skillsmd)
+- [Inspecting Logs and Reports](#inspecting-logs-and-reports)
+- [Recommended Ralph Loop Usage and Safety Checks](#recommended-ralph-loop-usage-and-safety-checks)
+- [Development](#development)
+
+---
+
+## Setup
+
+### Prerequisites
+
+- Python 3.11+
+- An Obsidian vault
+- Ollama with `exaone3.5:7.8b` installed for local summarization, or an OpenAI API key if you switch `llm.provider` to `openai`
+
+### Install
+
+```bash
+pip install -e ".[dev]"
+```
+
+### Configure
+
+```bash
+cp config.example.yaml config.yaml
+cp .env.example .env
+```
+
+Edit `config.yaml` to point at your Obsidian vault and imports directory. The default processor is local Ollama using `exaone3.5:7.8b`, so no cloud API key is required unless you change `llm.provider` to `openai`; in that case, edit `.env` and add `OPENAI_API_KEY`.
+
+---
+
+## ChatGPT Import Workflow
+
+1. **Export your ChatGPT history** from [Settings → Data Controls → Export data](https://help.openai.com/en/articles/7260999-how-do-i-export-my-chatgpt-history-and-data). You will receive a ZIP file containing `conversations.json`.
+
+2. **Copy the export file** into the directory configured as `importer.imports_dir` in `config.yaml` (default: `./imports`). The file must be named `conversations.json` or be inside an extracted ZIP folder.
+
+3. **Preview the import** (optional):
+
+   ```bash
+   secondbrain import --dry-run
+   ```
+
+   This shows which conversations would be imported and their planned output paths without writing any files.
+
+4. **Run the import**:
+
+   ```bash
+   secondbrain import
+   ```
+
+   Each conversation is written as a Markdown raw note to `obsidian.raw_notes_dir` (default: `imports/raw` inside your vault). An import manifest at `importer.manifest_path` prevents duplicate imports — re-running `import` with the same export file is safe.
+
+5. **Generate summaries**:
+
+   ```bash
+   secondbrain-agent process --limit 5 --dry-run
+   secondbrain-agent process --limit 5
+   ```
+
+   See [Processing and Summarization](#processing-and-summarization) for details.
+
+---
+
+## Claude Import Workflow
+
+1. **Export your Claude conversation history** from [Claude Settings → Account → Export data](https://claude.ai/settings). You will receive a JSON export file.
+
+2. **Copy the export file** into `importer.imports_dir`. The importer auto-detects Claude exports by their JSON structure.
+
+3. **Preview the import** (optional):
+
+   ```bash
+   secondbrain import --dry-run
+   ```
+
+4. **Run the import**:
+
+   ```bash
+   secondbrain import
+   ```
+
+   Claude conversations are normalized into the same schema as ChatGPT conversations and written as raw Markdown notes with YAML frontmatter to `obsidian.raw_notes_dir`. The import manifest prevents duplicates across repeated runs.
+
+5. **Generate summaries**:
+
+   ```bash
+   secondbrain-agent process --limit 5 --dry-run
+   secondbrain-agent process --limit 5
+   ```
+
+---
+
+## Processing and Summarization
+
+The `process` command reads Markdown raw chat notes from `obsidian.raw_notes_dir`, selects notes with `type: ai-chat-raw` and `status: unprocessed`, calls the configured LLM provider to generate summaries, action items, and classifications, then writes summary notes to `obsidian.summary_notes_dir`. By default, the LLM provider is local Ollama with `exaone3.5:7.8b`.
+
+Recommended vault layout:
+
+```text
+Obsidian/SecondBrain/
+  00_Inbox/AI_Chats/Raw/
+    ChatGPT/
+    Claude/
+    Codex/
+    Ralph/
+  30_Resources/AI_Chat_Summaries/
+```
+
+### Preview without writing files
+
+```bash
+secondbrain-agent process --limit 5 --dry-run
+```
+
+Dry-run shows up to five unprocessed raw notes that would be processed, their sensitivity labels, and the planned output filenames without calling the LLM or modifying any vault files.
+
+### Run summarization
+
+```bash
+secondbrain-agent process --limit 5
+```
+
+For each unprocessed raw note:
+
+- **Privacy check**: If the conversation triggers sensitivity detection and `privacy.skip_if_sensitive: true` is set, a [Needs_Review](#privacy-and-needs_review-behavior) note is written instead of a summary.
+- **Summarization**: The LLM generates a Korean-section summary note with: 핵심 요약, 중요한 인사이트, 실행할 일, 프로젝트 연결, 장기 지식 후보, Permanent Note 후보.
+- **Classification**: Each conversation is classified with project, area, tags, note_type, permanent_candidate, sensitivity, and confidence.
+- **Bidirectional linking**: The raw note frontmatter is updated with `status: processed`, `summary_note`, `processed_at`, and `sensitivity`. The summary note links back to the raw note.
+- **Action items**: Action items extracted by the LLM are rendered as Markdown checkboxes in the summary note.
+
+### Scan for new exports
+
+```bash
+secondbrain scan
+```
+
+Checks `importer.imports_dir` for unrecognized or unimported export files.
+
+---
+
+## Privacy and Needs\_Review Behavior
+
+The agent includes a privacy filter that runs before any LLM call. Configure it in `config.yaml`:
+
+```yaml
+privacy:
+  skip_if_sensitive: true
+  needs_review_dir: "00_Inbox/AI_Chats/Needs_Review"
+  sensitive_keywords:
+    - "confidential"
+    - "nda"
+    - "internal only"
+```
+
+### What is detected automatically
+
+- PEM private keys and certificates
+- OpenAI `sk-...` and Anthropic API keys
+- AWS `AKIA...` access key IDs
+- Generic `key=`, `token=`, `secret=`, `password=` assignments
+- Database connection strings (e.g. `postgres://user:pass@host`)
+- Any keywords listed under `privacy.sensitive_keywords`
+
+### Behavior when sensitivity is detected
+
+| `skip_if_sensitive` | Result |
+|---------------------|--------|
+| `true` | Conversation is **not sent to the LLM**. A Needs_Review note is written to `needs_review_dir` with the reason and detected sensitivity. |
+| `false` | Conversation is **masked** (secrets replaced with `[REDACTED]`) before being sent to the LLM, then processed normally. |
+
+### Needs\_Review notes
+
+Needs_Review notes are written to `obsidian.vault_path / privacy.needs_review_dir`. Each note includes:
+
+- Source file and source ID
+- Reason for routing to review (e.g. `api_key_detected`)
+- Detected sensitivity details
+- Recommended manual action
+
+The raw note frontmatter is updated to `status: needs_review` with a link to the review note. Re-running `process` on an already-reviewed conversation is idempotent — the same review note is overwritten, not duplicated.
+
+To act on Needs_Review notes, open them in Obsidian, review the content manually, and either delete the raw note or re-export with sensitive data removed before re-running `process`.
+
+---
+
+## Search and Synthesize
+
+### Keyword search
+
+Search the vault with a keyword query:
+
+```bash
+secondbrain search "python async patterns" --max-results 10
+```
+
+The search scans only directories listed under `search.allowed_dirs` in `config.yaml` and skips directories listed under `search.excluded_dirs` (e.g. Needs_Review, `.obsidian`). Results show the note title, relative path, a matching snippet, and a relevance score.
+
+Configure which directories are searchable:
+
+```yaml
+search:
+  allowed_dirs:
+    - "00_Inbox"
+    - "10_Projects"
+    - "20_Areas"
+    - "30_Resources"
+    - "40_Permanent"
+  excluded_dirs:
+    - "00_Inbox/AI_Chats/Needs_Review"
+    - "_Agent"
+    - ".obsidian"
+```
+
+### LLM synthesis
+
+Synthesize an answer grounded in your notes:
+
+```bash
+secondbrain synthesize "What have I learned about async Python?"
+```
+
+The command searches the vault, selects the top matching notes (up to `--max-sources`, default 5), and sends their content to the configured LLM to generate a grounded synthesis with cited Obsidian wikilinks.
+
+Options:
+
+| Flag | Description |
+|------|-------------|
+| `--max-sources N` | Maximum source notes to include (default: 5) |
+| `--save` | Write the synthesis note to `synthesize.syntheses_dir` (default: `30_Resources/Syntheses`) |
+| `--dry-run` | Show selected sources and planned output path without calling the LLM |
+
+```bash
+# Preview without writing or calling the LLM
+secondbrain synthesize "async Python" --dry-run
+
+# Save synthesis to vault
+secondbrain synthesize "async Python" --save
+```
+
+---
+
+## Permanent Note Candidates
+
+When the LLM classifies a conversation as `permanent_candidate: true`, it is eligible for promotion to a permanent note candidate.
+
+### Generate candidates
+
+```bash
+# Scan summary_notes_dir for eligible notes
+secondbrain generate-candidate
+
+# Use a specific summary note
+secondbrain generate-candidate --source /path/to/summary_note.md
+
+# Generate even if permanent_candidate is not set
+secondbrain generate-candidate --source /path/to/note.md --force
+
+# Preview without writing
+secondbrain generate-candidate --dry-run
+```
+
+Candidate notes are written **only** to `permanent_candidates.candidates_dir` (default: `40_Permanent/Candidates`). They are never written directly to `40_Permanent`. Each candidate note includes:
+
+- One-sentence thesis
+- Core idea
+- Supporting source wikilinks
+- Open questions for further exploration
+- Frontmatter: `type: permanent_candidate`, `status: candidate`
+
+To promote a candidate to a permanent note, open it in Obsidian, refine it, and move it manually to `40_Permanent`.
+
+---
+
+## Agent Memory Files (MEMORY.md, USER.md, SKILLS.md)
+
+The agent maintains three durable memory files under `agent.agent_dir` (default: `_Agent`) inside your vault:
+
+| File | Purpose |
+|------|---------|
+| `MEMORY.md` | Durable, generalizable insights learned from conversations — things worth remembering across sessions |
+| `USER.md` | Information about the vault owner's goals, preferences, and context |
+| `SKILLS.md` | Documented repeatable workflows the agent can invoke by name |
+
+These files are created automatically on first run. They are never auto-populated with raw conversation content — only explicit, high-quality entries are appended. Sensitive information is filtered before writing.
+
+### Registered skills
+
+`SKILLS.md` contains documented skill entries for:
+
+- `summarize_ai_chat` — Generate a structured summary of an AI chat export
+- `classify_conversation` — Classify a conversation by project, area, tags, note_type, and sensitivity
+- `extract_action_items` — Extract actionable tasks from a conversation summary
+- `create_permanent_candidate` — Generate a candidate permanent note from a high-value summary
+- `search_secondbrain` — Keyword search the vault and optionally synthesize with LLM
+
+Skills follow a structured format with `name`, `purpose`, `trigger`, `inputs`, `outputs`, and `procedure` fields, making them machine-readable for agent orchestration.
+
+---
+
+## Inspecting Logs and Reports
+
+After each `process` run, a timestamped Markdown report is written to your agent logs directory (default: `<vault>/_Agent/logs/`):
+
+```
+_Agent/logs/report_20260601T120000_process.md
+```
+
+Each report includes:
+
+- **Command** and **model/provider** used (no API keys stored)
+- **Counts**: processed, skipped, failed, review-required
+- **Output file paths** written during the run
+- **Errors** for any failed conversations
+- **Recommended next actions**
+
+To change the logs directory, set `logs.logs_dir` in `config.yaml`:
+
+```yaml
+logs:
+  logs_dir: "/absolute/path/to/logs"
+```
+
+---
+
+## Recommended Ralph Loop Usage and Safety Checks
+
+The Ralph agent runs one user story per iteration on the `ralph/secondbrain-agent-knowledge-layer` branch. Use it for autonomous feature implementation within a well-defined PRD.
+
+### Starting a Ralph loop
+
+```bash
+# From the secondbrain repo root
+claude --model claude-sonnet-4-6 < scripts/ralph/prompt.md
+```
+
+Or configure a recurring loop via Claude Code's `/loop` skill.
+
+### Safety checks before each iteration
+
+Before letting Ralph run, verify:
+
+1. **Branch is correct**: Ralph must be on `ralph/secondbrain-agent-knowledge-layer`, not `main`.
+2. **Tests are green**: Run `pytest` to confirm the baseline is clean.
+3. **No untracked sensitive files**: Run `git status` and ensure no `.env` or secret files are staged.
+4. **Review the PRD**: Confirm the next `passes: false` story is the one you want implemented.
+
+### What Ralph will and will not do
+
+| Ralph will | Ralph will not |
+|------------|---------------|
+| Implement one story per iteration | Modify `40_Permanent` notes directly |
+| Run `pytest` before committing | Delete raw chat files |
+| Update `prd.json` and `progress.txt` | Hardcode API keys |
+| Write changes only to the project directory | Push to `main` |
+| Add reusable patterns to `progress.txt` | Require a local LLM |
+
+### After Ralph completes all stories
+
+When all stories have `passes: true`, Ralph outputs `COMPLETE`. At that point:
+
+1. Review the full diff with `git diff main..HEAD`
+2. Run the full test suite: `pytest`
+3. Open a pull request for human review before merging to `main`
+4. Check `_Agent/logs/` for any processing reports or review-required notes
+
+---
+
+## Development
+
+```bash
+# Run all tests
+pytest
+
+# Run a specific test file
+pytest tests/test_cli.py -v
+
+# Install with dev dependencies
+pip install -e ".[dev]"
+```

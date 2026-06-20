@@ -1,0 +1,132 @@
+[
+  {
+    "id": "conv-001",
+    "title": "Python Tips",
+    "create_time": 1700000000.0,
+    "update_time": 1700000200.0,
+    "mapping": {
+      "root-node": {
+        "id": "root-node",
+        "message": null,
+        "parent": null,
+        "children": ["system-msg"]
+      },
+      "system-msg": {
+        "id": "system-msg",
+        "message": {
+          "id": "system-msg",
+          "author": {"role": "system"},
+          "create_time": 1700000000.0,
+          "content": {
+            "content_type": "text",
+            "parts": ["You are a helpful assistant."]
+          }
+        },
+        "parent": "root-node",
+        "children": ["user-msg-1"]
+      },
+      "user-msg-1": {
+        "id": "user-msg-1",
+        "message": {
+          "id": "user-msg-1",
+          "author": {"role": "user"},
+          "create_time": 1700000010.0,
+          "content": {
+            "content_type": "text",
+            "parts": ["What are some Python best practices?"]
+          }
+        },
+        "parent": "system-msg",
+        "children": ["assistant-msg-1"]
+      },
+      "assistant-msg-1": {
+        "id": "assistant-msg-1",
+        "message": {
+          "id": "assistant-msg-1",
+          "author": {"role": "assistant"},
+          "create_time": 1700000020.0,
+          "content": {
+            "content_type": "text",
+            "parts": ["Use list comprehensions.", "Write docstrings for all functions."]
+          }
+        },
+        "parent": "user-msg-1",
+        "children": ["user-msg-2"]
+      },
+      "user-msg-2": {
+        "id": "user-msg-2",
+        "message": {
+          "id": "user-msg-2",
+          "author": {"role": "user"},
+          "create_time": 1700000030.0,
+          "content": {
+            "content_type": "text",
+            "parts": ["Can you give me an example?"]
+          }
+        },
+        "parent": "assistant-msg-1",
+        "children": ["assistant-msg-2"]
+      },
+      "assistant-msg-2": {
+        "id": "assistant-msg-2",
+        "message": {
+          "id": "assistant-msg-2",
+          "author": {"role": "assistant"},
+          "create_time": 1700000040.0,
+          "content": {
+            "content_type": "text",
+            "parts": ["Sure! Here is an example: [x**2 for x in range(10)]"]
+          }
+        },
+        "parent": "user-msg-2",
+        "children": []
+      }
+    },
+    "current_node": "assistant-msg-2",
+    "conversation_id": "conv-001"
+  },
+  {
+    "id": "conv-002",
+    "title": "Quick Question",
+    "create_time": 1700100000.0,
+    "update_time": 1700100060.0,
+    "mapping": {
+      "root-node-2": {
+        "id": "root-node-2",
+        "message": null,
+        "parent": null,
+        "children": ["user-q"]
+      },
+      "user-q": {
+        "id": "user-q",
+        "message": {
+          "id": "user-q",
+          "author": {"role": "user"},
+          "create_time": 1700100010.0,
+          "content": {
+            "content_type": "text",
+            "parts": ["What is 2 + 2?"]
+          }
+        },
+        "parent": "root-node-2",
+        "children": ["assistant-a"]
+      },
+      "assistant-a": {
+        "id": "assistant-a",
+        "message": {
+          "id": "assistant-a",
+          "author": {"role": "assistant"},
+          "create_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": ["4"]
+          }
+        },
+        "parent": "user-q",
+        "children": []
+      }
+    },
+    "current_node": "assistant-a",
+    "conversation_id": "conv-002"
+  }
+]

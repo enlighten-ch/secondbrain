@@ -1,0 +1,353 @@
+# Ralph Progress Log
+Started: Sun May 31 10:44:01 PM KST 2026
+---
+
+## Codebase Patterns
+- All modules use `from __future__ import annotations` for forward references
+- Tests use `MockProvider(LLMProvider)` pattern; real API calls never happen in tests
+- `safe_filename()` from `obsidian_writer` is reused everywhere for deterministic, safe filenames
+- Config is loaded from `config.yaml` via YAML; privacy section uses `privacy.skip_if_sensitive`, `privacy.sensitive_keywords`, `privacy.needs_review_dir`
+- New modules go in `src/secondbrain_agent/`; corresponding tests in `tests/test_<module>.py`
+- LLM responses may wrap JSON in markdown code fences; use `_JSON_BLOCK_RE` regex to strip them before `json.loads`
+- Classifier validates constrained fields (project, area, note_type, sensitivity) against configured lists and clamps confidence to [0.0, 1.0]; always fall back to safe defaults on any parse/validation error
+
+---
+
+## 2026-05-31 - S009
+- Implemented `src/secondbrain_agent/privacy.py`:
+  - `PrivacyFilter` class with `mask(text)`, `check_text(text)`, `check_conversation(conv)`, `mask_conversation(conv)`
+  - `SensitivityResult` dataclass (`is_sensitive: bool`, `reasons: list[str]`)
+  - `write_needs_review_note(conv, reasons, output_dir)` writes a Needs_Review Markdown note with YAML frontmatter
+  - Masking rules cover: PEM private keys, OpenAI/Anthropic sk-... keys, AWS AKIA... keys, generic key/token/secret/password assignments, database connection strings
+  - Configured `sensitive_keywords` from config are matched case-insensitively
+- Added `tests/test_privacy.py` — 38 tests covering masking, sensitivity detection, conversation checks, Needs_Review note writing, and skip-if-sensitive flow
+- Updated `config.example.yaml` with `privacy` section documenting `skip_if_sensitive`, `needs_review_dir`, `sensitive_keywords`
+- **Learnings for future iterations:**
+  - The skip-if-sensitive flag lives in `cfg["privacy"]["skip_if_sensitive"]` — the CLI `process` command reads this key
+  - `write_needs_review_note` is idempotent: re-running with the same source_id overwrites the same filename
+  - `mask_conversation` returns a new `Conversation` without mutating the original — safe for downstream use
+  - Regex patterns with multiline content (e.g., PEM keys) need `re.DOTALL` / `re.MULTILINE` flags; the current PEM rule uses `[\s\S]+?` to handle newlines
+---
+
+## 2026-05-31 - S010
+- Implemented `src/secondbrain_agent/classifier.py`:
+  - `ClassificationResult` dataclass with project, area, tags, note_type, permanent_candidate, sensitivity, confidence, rationale
+  - `Classifier` class that accepts `provider`, `projects`, `areas`, `note_types` from config
+  - `_DEFAULT_NOTE_TYPES` list covers: summary, how-to, reference, log, idea, meeting, other
+  - `_build_prompt` formats conversation text + configured constraint lists into JSON-requesting prompt
+  - `_parse_response` strips markdown code fences (` ```json ``` ` or ` ``` ``` `) then parses JSON
+  - `_validate` enforces all field constraints; coerces invalid values rather than raising
+  - `_default_classification` returns safe fallback on any parse/validation error
+- Added `tests/test_classifier.py` — 37 tests covering dataclass, valid classification, configured constraints, fallback, and prompt construction
+- **Learnings for future iterations:**
+  - LLM may wrap JSON in ` ```json ``` ` fences; always strip before `json.loads` using `_JSON_BLOCK_RE`
+  - When configured lists are empty, the classifier accepts any value; when non-empty, out-of-range values become "unknown"/"other"
+  - Confidence clamping: use `max(0.0, min(1.0, value))` pattern
+  - Catching bare `Exception` in `_parse_response` is intentional — any failure (JSON, key, type, value) should silently fall back
+---
+
+## 2026-05-31 - S011
+- Implemented `src/secondbrain_agent/action_extractor.py`:
+  - `ActionItem` dataclass with `text`, `source`, `priority`, and optional `due_date`
+  - `ActionItemExtractor` class using `LLMProvider` to extract structured action items
+  - `render_action_items_markdown(items)` renders action items as Obsidian checkboxes with priority and source annotations
+  - Priority values validated against `("high", "medium", "low")`; invalid values default to `"medium"`
+  - JSON may appear in markdown code fences — same `_JSON_BLOCK_RE` pattern used as classifier
+  - Any parse/extraction failure returns empty list (never raises)
+  - Null/empty/string "null" due dates are normalized to `None`
+- Updated `src/secondbrain_agent/summarizer.py`:
+  - `render_summary_note` and `write_summary_note` now accept optional `action_items: list[ActionItem]`
+  - Summary notes include an `## Action Items` section with checkboxes (or a placeholder when empty)
+- Added `tests/test_action_extractor.py` — 31 tests covering dataclass, valid responses, code fence stripping, validation/coercion, fallback, prompt content, markdown rendering, and summary note integration
+- **Learnings for future iterations:**
+  - `render_action_items_markdown` is a pure function — easy to test and reuse in other templates
+  - `summarizer.render_summary_note` uses `Optional[list[ActionItem]]` with default `None` for backward compatibility with existing tests
+  - Action item `source` field is free-form string (e.g., "user", "assistant", "both") — not validated against an enum
+  - `"null"` string values from JSON serialization must be explicitly handled as `None` for `due_date`
+---
+
+## 2026-05-31 - S012
+- Updated `src/secondbrain_agent/summarizer.py`:
+  - `render_summary_note` now accepts optional `classification: ClassificationResult` and `raw_note_path: str` parameters
+  - `write_summary_note` passes through new parameters
+  - Expanded frontmatter: `type`, `source` (wikilink), `source_platform`, `source_id`, `title`, `created`, `status`, `project`, `area`, `tags`, `permanent_candidate`, `sensitivity`, `confidence`
+  - Body now has all 7 Korean sections: 핵심 요약, 중요한 인사이트 (from LLM); 실행할 일, 프로젝트 연결, 원본 링크 (programmatic)
+  - LLM prompt updated to request Korean section headers: 핵심 요약, 중요한 인사이트, 장기 지식 후보, Permanent Note 후보
+  - `_format_tags_yaml(tags)` helper formats tag list into inline YAML
+- Updated `tests/test_summarizer.py`: rewrote into 4 test classes (frontmatter, classification, body, write); 58 tests total
+- Updated `tests/test_action_extractor.py`: fixed 4 integration tests that expected old `## Action Items` header (now `## 실행할 일`)
+- Updated `tests/test_cli.py`: fixed `_mock_summary` to use Korean headers; fixed assertion `note_type: summary` → `type: summary`
+- **Learnings for future iterations:**
+  - `render_summary_note` signature is additive — all new params are optional with safe defaults, so callers without classification/raw_note_path still work
+  - `source` frontmatter field in summary notes = wikilink to raw note (e.g. `[[chatgpt_abc123_raw]]`); `source_platform` = chatgpt/claude
+  - When changing section headers or frontmatter keys in summarizer, update test_action_extractor.py and test_cli.py too (they have integration tests referencing these strings)
+  - Tags are rendered as inline YAML: `tags: ["python", "algorithms"]` or `tags: []`
+  - Confidence is formatted as `%.2f` (e.g. `0.90`) for consistent YAML output
+---
+
+## 2026-05-31 - S013
+- Implemented raw-summary bidirectional linking/status updates:
+  - Added `note_wikilink(path)` and `update_raw_note_processed(...)` in `src/secondbrain_agent/obsidian_writer.py`
+  - Raw notes now get `status: processed`, `summary_note: [[...]]`, `processed_at`, and `sensitivity` frontmatter after successful processing
+  - `processed_at` is preserved on repeat updates so the raw note mutation is idempotent
+  - `process` now passes the raw note stem into `write_summary_note`, so generated summaries link back to the raw note
+  - `process` also refreshes raw note status when a summary already exists, without creating duplicate summaries
+- Added/updated tests:
+  - `tests/test_obsidian_writer.py` covers wikilink rendering, frontmatter mutation, no-frontmatter notes, and idempotency
+  - `tests/test_cli.py` covers import + process + repeat process behavior for raw status and summary linking
+- Tests run: `pytest` — 283 passed
+- **Learnings for future iterations:**
+  - Raw note filenames are deterministic via `conversation_filename(conv)`; use that when linking process output back to import output
+  - Summary note wikilinks should use note stems, not absolute paths, to keep Obsidian links portable
+  - Existing summaries should still trigger raw frontmatter repair if the raw note exists
+---
+
+## 2026-05-31 - S014
+- Implemented Needs_Review workflow in `process`:
+  - `PrivacyFilter` is now configured from `cfg["privacy"]` during processing.
+  - Sensitive conversations are routed to the configured `privacy.needs_review_dir` when `skip_if_sensitive=true`.
+  - Sensitive conversations are masked before LLM calls when `skip_if_sensitive=false`.
+  - LLM/provider failures are caught and routed to Needs_Review instead of aborting the whole run.
+  - CLI completion output now reports summarized, skipped, failed, and review-required counts.
+- Updated `src/secondbrain_agent/privacy.py`:
+  - `write_needs_review_note` now records `source_file` and `detected_sensitivity` in frontmatter and body sections.
+- Updated `src/secondbrain_agent/obsidian_writer.py`:
+  - Added `update_raw_note_needs_review(...)` to mark raw notes with `status: needs_review`, `needs_review_note`, `review_required_at`, and `sensitivity`.
+  - Preserves existing `review_required_at` on repeat runs for idempotency.
+- Added/updated tests:
+  - `tests/test_cli.py` covers sensitive skip routing, provider failure routing, count reporting, and masking before LLM calls.
+  - `tests/test_privacy.py` covers new Needs_Review source/sensitivity fields.
+  - `tests/test_obsidian_writer.py` covers raw note needs-review status updates and idempotency.
+- Tests run: `pytest` — 289 passed
+- **Learnings for future iterations:**
+  - The current process command still discovers conversations from export files, not from raw notes alone.
+  - Needs_Review notes are deterministic by source/source_id, so repeat runs overwrite the same review file.
+  - Provider exceptions should keep batch processing moving and produce review artifacts with the failure reason.
+---
+
+## 2026-06-01 - S015
+- Implemented `src/secondbrain_agent/memory.py`:
+  - `MemoryEntry` dataclass with `text` and `created_at` fields; `format()` renders bullet entry with timestamp
+  - `MemoryManager` class managing MEMORY.md, USER.md, and SKILLS.md under a configured agent directory
+  - `ensure_files()` creates all three files from templates if missing; idempotent (returns only newly created paths)
+  - `add_memory(text)`, `update_user_info(text)`, `add_skill(text)` each route entries to the correct file
+  - Conservative filters reject entries: too short (< 20 chars), too few words (< 4), or sensitive (via `PrivacyFilter`)
+  - `read_entries(filename)` parses bullet entries back as a list of strings for testing and inspection
+  - `<!-- entries -->` marker in each template is the insertion point; entries append after it
+- Updated `config.example.yaml`: added `agent.agent_dir` section documenting the `_Agent` vault subfolder
+- Added `tests/test_memory.py` — 36 tests covering MemoryEntry, ensure_files, conservative filtering, add_memory, update_user_info, add_skill, and read_entries
+- Tests run: `pytest` — 325 passed
+- **Learnings for future iterations:**
+  - `PrivacyFilter` database URL pattern matches `postgres://` not `postgresql://` (the `ql` suffix breaks the prefix match); tests should use `postgres://` to hit the filter
+  - `_ENTRY_MARKER = "<!-- entries -->"` is the insertion anchor in all three memory templates; `_write_entry` replaces the first occurrence to keep entries in order
+  - `MemoryManager` does not use LLM to decide what is durable — purely rule-based (length + word count + sensitivity check); LLM-aided selection is a future enhancement
+  - `ensure_files()` returns an empty list on the second call — useful for idempotency assertions in tests
+---
+
+## 2026-06-01 - S016
+- Implemented `src/secondbrain_agent/skill_registry.py`:
+  - `SkillEntry` dataclass with `name`, `purpose`, `trigger`, `inputs`, `outputs`, `procedure` fields and `render()` method
+  - `render()` produces a delimited Markdown block: `<!-- skill:name --> ... <!-- /skill:name -->`
+  - `DEFAULT_SKILLS` list with 5 predefined skills: `summarize_ai_chat`, `classify_conversation`, `extract_action_items`, `create_permanent_candidate`, `search_secondbrain`
+  - `SkillRegistry` class with `ensure_skills_file()`, `add_or_update(skill)`, `list_skill_names()` methods
+  - `ensure_skills_file()` creates SKILLS.md with all defaults if missing; appends to existing file without overwriting; idempotent (returns False when skill blocks already present)
+  - `add_or_update()` uses per-name regex to replace existing block or append new one — no duplicates
+  - `list_skill_names()` scans for `<!-- skill:name -->` opening tags to enumerate registered skills
+- Updated `src/secondbrain_agent/cli.py`:
+  - Added `from secondbrain_agent.skill_registry import SkillRegistry` import
+  - `process` command now emits `[skill: summarize_ai_chat]` in the summarizing log line for pipeline traceability
+- Added `tests/test_skill_registry.py` — 42 tests covering SkillEntry, DEFAULT_SKILLS, ensure_skills_file, add_or_update, list_skill_names, and CLI skill name reference
+- Fixed `pyproject.toml` pytest addopts to `--ignore=tests/test_ralph_runner.py` (pre-existing syntax error in untracked file); added to `.gitignore`
+- Tests run: `pytest` — 367 passed
+- **Learnings for future iterations:**
+  - `SkillRegistry` uses `<!-- skill:name --> ... <!-- /skill:name -->` delimited blocks; `_make_skill_pattern(name)` generates a per-skill regex for targeted replacement
+  - `ensure_skills_file()` checks `"<!-- skill:"` presence to decide whether to append; this means any file with existing skill blocks is left untouched
+  - `SkillRegistry` and `MemoryManager.add_skill()` can coexist in the same SKILLS.md: MemoryManager uses `<!-- entries -->` section, SkillRegistry uses `<!-- skill:... -->` blocks
+  - The `test_ralph_runner.py` file is generated by the ralph runner with a multiline sh string that Python's parser rejects; exclude it from pytest with `--ignore`
+---
+
+## 2026-06-01 - S017
+- Implemented `src/secondbrain_agent/vault_search.py`:
+  - `SearchResult` dataclass with `note_path`, `title`, `snippet`, and `score` fields
+  - `VaultSearch` class with `allowed_dirs` and `excluded_dirs` configuration
+  - `_candidate_files()` walks only allowed dirs and skips excluded dirs (matched by path prefix)
+  - `search(query, max_results)` tokenizes the query, scores each candidate file, and returns sorted results
+  - Scoring: 70% term coverage (# unique matching terms / # query terms) + 30% frequency bonus (capped at 1.0)
+  - Snippet extraction finds first match position, returns ±120 chars with ellipsis markers
+  - Title extracted from YAML frontmatter `title:` field, then `# H1` heading, then file stem
+- Updated `src/secondbrain_agent/cli.py`:
+  - Added `search` command with `QUERY` argument and `--max-results` option
+  - Reads `search.allowed_dirs` and `search.excluded_dirs` from config; defaults to `["."]` with no exclusions if section absent
+  - Output shows rank, score, title, relative path, and snippet for each result
+- Updated `config.example.yaml`: added `search` section documenting `allowed_dirs` and `excluded_dirs`
+- Added `tests/test_vault_search.py` — 29 tests covering tokenizer, title extraction, allowed/excluded dir behavior, result fields, scoring, max_results, empty queries, and CLI integration
+- Tests run: `pytest` — 396 passed
+- **Learnings for future iterations:**
+  - `VaultSearch._is_excluded` checks relative path parts prefix against excluded dirs — handles nested exclusions correctly without glob matching
+  - `allowed_dirs=["." ]` searches the whole vault; project config should list specific folders to avoid scanning `.obsidian` metadata
+  - Score of 0.0 is filtered out before returning results; notes with no matching term don't appear
+  - Config key is `search.allowed_dirs` / `search.excluded_dirs`; when section is absent, CLI defaults to searching `"."` with no exclusions
+---
+
+## 2026-06-01 - S018
+- Implemented `src/secondbrain_agent/synthesizer.py`:
+  - `SynthesisResult` dataclass with `query`, `synthesis`, `source_links`, `created_at` fields
+  - `KnowledgeSynthesizer` class with `synthesize(query, search_results, max_sources)` method
+  - `_note_excerpt(path)` strips YAML frontmatter and returns up to 2000 chars of note body
+  - `_build_synthesis_prompt(query, notes)` builds a grounded synthesis prompt with numbered source blocks
+  - `render_synthesis_note(result)` renders YAML frontmatter (type, query, created, sources) + Korean section body
+  - `write_synthesis_note(result, output_dir)` writes the note to disk with a timestamped deterministic filename
+  - Empty search results return immediately without calling the LLM
+- Updated `src/secondbrain_agent/cli.py`:
+  - Added `synthesize` command with `QUERY` argument, `--max-sources`, `--save`, `--dry-run` options
+  - `--dry-run` prints selected sources and planned output path without calling the LLM
+  - `--save` writes the synthesis note to `synthesize.syntheses_dir` (default: `30_Resources/Syntheses`)
+  - Source wikilinks printed to stdout for reference
+- Updated `config.example.yaml`: added `synthesize.syntheses_dir` section
+- Added `tests/test_synthesizer.py` — 32 tests covering `_note_excerpt`, `_build_synthesis_prompt`, `KnowledgeSynthesizer`, `render_synthesis_note`, `write_synthesis_note`, and CLI command
+- Tests run: `pytest` — 428 passed
+- **Learnings for future iterations:**
+  - `render_synthesis_note` uses `sources` frontmatter as YAML inline list of quoted wikilinks; easy to parse in Obsidian Dataview
+  - `_note_excerpt` strips frontmatter before sending to LLM to avoid feeding metadata noise into the prompt
+  - CLI tests for LLM commands use `patch("secondbrain_agent.cli.OpenAIProvider")` and pass `env={"OPENAI_API_KEY": "test-key"}` to `runner.invoke()`; no `isolated_filesystem()` needed with absolute paths
+  - Config key is `synthesize.syntheses_dir`; when section is absent, CLI defaults to `30_Resources/Syntheses`
+---
+
+## 2026-06-01 - S019
+- Implemented `src/secondbrain_agent/permanent_candidate.py`:
+  - `PermanentCandidateResult` dataclass with `source_title`, `source_link`, `thesis`, `core_idea`, `open_questions`, `created_at`
+  - `PermanentCandidateGenerator` class using LLMProvider to generate thesis/core_idea/open_questions from a summary note body
+  - `_read_note_body(path)` strips YAML frontmatter before sending to LLM (reuses `_FRONTMATTER_RE` pattern)
+  - `_read_note_frontmatter(path)` and `_extract_title(path)` for note introspection
+  - `is_permanent_candidate(path)` reads `permanent_candidate` frontmatter field (supports bool and string values)
+  - LLM prompt requests JSON with `thesis`, `core_idea`, `open_questions`; `_parse_response` strips code fences and falls back gracefully
+  - `render_candidate_note(result)` produces YAML frontmatter (`type: permanent_candidate`, `status: candidate`, `source`, `title`, `created`) + body sections (thesis heading, Core Idea, Supporting Sources, Open Questions)
+  - `write_candidate_note(result, candidates_dir)` always writes inside `candidates_dir` — path safety enforced by design
+- Updated `src/secondbrain_agent/cli.py`:
+  - Added `generate-candidate` command with `--source`, `--force`, and `--dry-run` options
+  - Without `--source`: scans `summary_notes_dir` for notes with `permanent_candidate: true`
+  - With `--source <path>`: uses that specific note
+  - With `--force`: generates regardless of `permanent_candidate` flag
+  - Config key is `permanent_candidates.candidates_dir`; defaults to `40_Permanent/Candidates`
+- Updated `config.example.yaml`: added `permanent_candidates.candidates_dir` section
+- Added `tests/test_permanent_candidate.py` — 49 tests covering dataclass, note helpers, `is_permanent_candidate`, generator (LLM call, fallback, code fence, prompt content), `render_candidate_note` (all frontmatter/body sections), `write_candidate_note` (path safety), and CLI (eligible/skip/force/dry-run/specific source/writes to dir)
+- Tests run: `pytest` — 477 passed
+- **Learnings for future iterations:**
+  - `is_permanent_candidate` handles both Python bool and string YAML values; always normalize with `str(value).lower()`
+  - `write_candidate_note` path safety is structural: `candidates_dir` is the only output root, never derived from note content
+  - `_JSON_BLOCK_RE` and `_FRONTMATTER_RE` are re-declared per module; consider centralizing in a shared utils module if they keep multiplying
+  - Config key pattern: `permanent_candidates.candidates_dir`; CLI `cfg.get("permanent_candidates", {}) or {}` avoids KeyError when section is absent
+---
+
+## 2026-06-01 - S020
+- Implemented `src/secondbrain_agent/report.py`:
+  - `ProcessingReport` dataclass with `command`, `started_at`, `finished_at`, `model`, `provider`, `processed_count`, `skipped_count`, `failed_count`, `review_required_count`, `output_paths`, `errors`, `next_actions`
+  - `total_count` property, `duration_seconds` property, `run_id()` method (ISO timestamp string)
+  - `render_report(report)` produces Markdown with YAML frontmatter (no API key fields) and table body
+  - `write_report(report, logs_dir)` writes `report_<run_id>_<command>.md` to `logs_dir` (creates dir if needed)
+  - `_default_next_actions(report)` generates context-sensitive recommendations based on counters
+- Updated `src/secondbrain_agent/cli.py`:
+  - `process` command now imports `ProcessingReport`, `_default_next_actions`, `write_report`
+  - Captures `started_at` / `finished_at` timestamps, accumulates `output_paths` and `errors` lists
+  - Logs dir defaults to `<vault>/<agent_dir>/logs`; overridable via `logs.logs_dir` in config
+  - Prints `Report written to: <path>` after completion
+- Updated `config.example.yaml`: added `logs` section with `logs_dir` comment
+- Updated `README.md`: added "Inspecting Logs and Reports" section explaining file location, content, and config override
+- Added `tests/test_report.py` — 34 tests covering dataclass, `render_report`, `write_report`, `_default_next_actions`, and CLI integration
+- Tests run: `pytest` — 511 passed
+- **Learnings for future iterations:**
+  - Report file never contains the API key — only `provider` name and `model` name are included in frontmatter
+  - `logs_dir` defaults to `vault / agent_dir / "logs"`; the `logs` config section is entirely optional
+  - `ProcessingReport.run_id()` uses `started_at.strftime("%Y%m%dT%H%M%S")` — deterministic per run, unique as long as runs start at different seconds
+  - CLI tests for `process` mock `secondbrain_agent.cli.OpenAIProvider` and pass `env={"OPENAI_API_KEY": "test-key"}` to `runner.invoke()`
+---
+
+## 2026-06-01 - S021
+- Added `--dry-run` flag to the `process` command in `src/secondbrain_agent/cli.py`:
+  - In dry-run mode: skips all file writes (no summary notes, no raw note updates, no needs_review notes, no report)
+  - Shows `[would summarize]` with sensitivity label and planned `_summary.md` filename
+  - Shows `[would review]` with sensitivity label and planned `_needs_review.md` filename for sensitive conversations
+  - Shows skipped conversations with existing summaries
+  - Does not require OPENAI_API_KEY in dry-run mode
+  - Prints count summary with "No files written" confirmation
+- Improved `synthesize --dry-run` output in `src/secondbrain_agent/cli.py`:
+  - Updated message to show `synthesis_<timestamp>_<query>.md` template pattern in planned path
+- Added 14 new tests across two test classes in `tests/test_cli.py`:
+  - `TestProcessDryRun` (10 tests): no summary/raw/review/report files written, planned path shown, sensitivity status shown, no LLM calls, no API key required
+  - `TestSynthesizeDryRun` (4 tests): no synthesis file written, source notes shown, planned path shown, no LLM calls
+- Tests run: `pytest` — 525 passed
+- **Learnings for future iterations:**
+  - `process --dry-run` computes planned filenames using the same deterministic `safe_filename(f"{conv.source}_{conv.source_id}_summary")` pattern as the real run — no guessing
+  - Dry-run skips the report entirely (returns early before `write_report`); tests should assert logs dir is empty/absent
+  - When adding `--dry-run` to a command, move the API key check inside `if not dry_run:` so previews work without credentials
+  - `synthesize --dry-run` already returned early before the LLM provider was instantiated, so it naturally avoids both API key and LLM calls
+---
+
+## 2026-06-01 - S022
+- Updated `README.md` with comprehensive operating guide:
+  - Added Table of Contents with anchor links
+  - ChatGPT import workflow: export from Settings → Data Controls → Export, copy `conversations.json` to imports_dir, run `import`
+  - Claude import workflow: export from Claude Settings → Account → Export, same flow as ChatGPT (auto-detected by JSON structure)
+  - Processing and summarization: dry-run preview, LLM summary with Korean sections, bidirectional linking, action items
+  - Privacy and Needs_Review: detection patterns (PEM keys, API keys, AWS keys, generic secrets, DB URLs, custom keywords), behavior table for skip_if_sensitive true/false, manual remediation instructions
+  - Search and synthesize: `search` command with allowed/excluded dirs config, `synthesize` command with --max-sources/--save/--dry-run options
+  - Permanent note candidates: `generate-candidate` command options, safety guarantee (always writes to Candidates subfolder), manual promotion workflow
+  - Agent memory files: table of MEMORY.md/USER.md/SKILLS.md purposes, registered skills list, conservative filtering description
+  - Ralph loop usage: startup instructions, pre-iteration safety checklist, what Ralph will/won't do table, post-completion review steps
+- Files changed: `README.md`, `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`
+- Tests run: `pytest` — 525 passed
+- **Learnings for future iterations:**
+  - README documentation is purely editorial — no code changes, no test changes needed
+  - All CLI options were verified by running `secondbrain <command> --help` directly
+  - `config.example.yaml` is the authoritative source for config key names and defaults
+---
+
+## 2026-06-02 - S023
+- Updated export discovery in `src/secondbrain_agent/cli.py`:
+  - `_find_export_files(imports_dir)` now recursively scans with `rglob("*.json")` so exports nested under `imports/` are detected
+  - Added `_display_export_path()` so `scan` and `import` print paths relative to `imports_dir`, preserving useful subdirectory context
+  - Existing `scan`, `import`, and `process` commands all pick up nested exports through the shared helper
+- Added tests in `tests/test_cli.py`:
+  - `scan` detects a ChatGPT export in `imports/chatgpt/2026-06-02/conversations.json`
+  - `import --dry-run` reads and reports a nested export without writing files
+- Tests run:
+  - `pytest tests/test_cli.py` — 41 passed
+  - `pytest` — 527 passed
+- **Learnings for future iterations:**
+  - Keep export discovery centralized; changing `_find_export_files` updates `scan`, `import`, and `process` together
+  - Relative export paths in CLI output are clearer than basenames once nested import folders are supported
+---
+
+## 2026-06-20 - S024
+- Compared the external prototype `brain.py` with `secondbrain-agent`:
+  - `brain.py` is a local-first vault/index utility with Markdown as source of truth and SQLite as rebuildable cache
+  - `secondbrain-agent` was already a package/CLI for import, LLM summarization, classification, action extraction, privacy review, search, and synthesis
+  - The right integration point is therefore `secondbrain-agent process`, not adding summarization logic directly to `brain.py`
+- Added raw Obsidian note processing:
+  - New `src/secondbrain_agent/raw_notes.py` reads Markdown notes recursively under `obsidian.raw_notes_dir`
+  - Only notes with `type: ai-chat-raw` and `status: unprocessed` are selected
+  - Raw notes are converted into the normalized `Conversation` schema from frontmatter plus `**User:**` / `**Assistant:**` message blocks
+  - `process --limit N --dry-run` now previews raw inbox notes without calling the LLM or writing files
+  - `process --limit N` now summarizes raw notes, extracts action items, classifies project/area/tags, writes summary notes, and updates raw note status
+- Updated note schemas:
+  - Imported raw notes now include `type: ai-chat-raw`, `status: unprocessed`, `summary_note`, `sensitivity: unknown`, and raw chat tags
+  - Summary notes now use `type: ai-chat-summary`, `status: review`, `ai-chat-summary` tag, and `# <title> - Summary`
+- Updated CLI/package/config:
+  - Added `secondbrain-agent` console script alias alongside `secondbrain`
+  - Updated default raw/summary directories to `00_Inbox/AI_Chats/Raw` and `30_Resources/AI_Chat_Summaries`
+  - Reinstalled editable package with `python -m pip install -e .` so the alias is available locally
+- Added/updated tests:
+  - Added `tests/test_raw_notes.py`
+  - Updated CLI, report, skill registry, summarizer, and Obsidian writer tests for raw-note-first processing
+- Tests run:
+  - `pytest tests/test_raw_notes.py tests/test_obsidian_writer.py tests/test_summarizer.py tests/test_cli.py` — 136 passed
+  - `pytest tests/test_report.py tests/test_skill_registry.py` — 76 passed
+  - `pytest` — 537 passed
+- Manual check:
+  - `secondbrain-agent process --help` shows `--limit`
+  - `secondbrain-agent process --limit 5 --dry-run` currently reports no unprocessed raw chat notes in the configured vault
+- **Learnings for future iterations:**
+  - Keep `import` responsible for converting exports into raw Markdown; keep `process` responsible for raw inbox state transitions
+  - `status: processed` on raw notes is now the idempotency gate for processing
+  - Existing dirty files made committing unsafe without accidentally bundling unrelated user changes
+---

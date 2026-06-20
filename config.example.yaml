@@ -1,0 +1,76 @@
+# Secondbrain Agent configuration example
+# Copy this file to config.yaml and fill in your values
+
+obsidian:
+  # Absolute path to your Obsidian vault
+  vault_path: "/path/to/your/obsidian/vault"
+  # Subfolder inside vault for raw imported conversations
+  raw_notes_dir: "00_Inbox/AI_Chats/Raw"
+  # Subfolder for AI-summarized notes
+  summary_notes_dir: "30_Resources/AI_Chat_Summaries"
+
+importer:
+  # Directory containing exported conversation files to import
+  imports_dir: "./imports"
+  # Path to the import manifest (tracks already-imported conversations)
+  manifest_path: "./imports/.manifest.json"
+
+llm:
+  # Provider to use for summarization: "ollama" or "openai"
+  provider: "ollama"
+  # Ollama server URL for local models
+  base_url: "http://localhost:11434"
+  # Local EXAONE model name
+  model: "exaone3.5:7.8b"
+  # Sampling temperature for Ollama
+  temperature: 0.2
+  # Ollama context window
+  num_ctx: 4096
+  # HTTP timeout for local model generation
+  timeout_seconds: 300
+  # Maximum generated tokens for summary generation
+  max_output_tokens: 1024
+
+privacy:
+  # When true, conversations flagged as sensitive are skipped and routed to Needs_Review
+  skip_if_sensitive: true
+  # Directory inside the vault for Needs_Review notes
+  needs_review_dir: "00_Inbox/AI_Chats/Needs_Review"
+  # Additional keywords that trigger sensitivity detection (case-insensitive)
+  sensitive_keywords:
+    - "confidential"
+    - "nda"
+    - "internal only"
+
+agent:
+  # Subfolder inside the vault for agent memory files (MEMORY.md, USER.md, SKILLS.md)
+  agent_dir: "_Agent"
+
+search:
+  # Vault subdirectories to include in keyword search (relative to vault_path)
+  # Use "." to search the entire vault
+  allowed_dirs:
+    - "00_Inbox"
+    - "10_Projects"
+    - "20_Areas"
+    - "30_Resources"
+    - "40_Permanent"
+  # Vault subdirectories to exclude from search (relative to vault_path)
+  excluded_dirs:
+    - "00_Inbox/AI_Chats/Needs_Review"
+    - "_Agent"
+    - ".obsidian"
+
+synthesize:
+  # Subfolder inside the vault where synthesis notes are saved (when --save is used)
+  syntheses_dir: "30_Resources/Syntheses"
+
+permanent_candidates:
+  # Subfolder inside the vault where permanent note candidates are written
+  # Never write directly to 40_Permanent; always use the Candidates subfolder
+  candidates_dir: "40_Permanent/Candidates"
+
+logs:
+  # Directory where timestamped processing reports are written after each CLI run.
+  # Defaults to <vault_path>/<agent.agent_dir>/logs when omitted.
+  # logs_dir: "/path/to/logs"

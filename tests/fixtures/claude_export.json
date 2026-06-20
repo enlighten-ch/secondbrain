@@ -1,0 +1,84 @@
+[
+  {
+    "uuid": "conv-claude-001",
+    "name": "Python Best Practices",
+    "created_at": "2024-01-15T10:00:00.000000+00:00",
+    "updated_at": "2024-01-15T10:05:00.000000+00:00",
+    "chat_messages": [
+      {
+        "uuid": "msg-001",
+        "text": "What are some Python best practices?",
+        "sender": "human",
+        "index": 0,
+        "created_at": "2024-01-15T10:00:00.000000+00:00",
+        "updated_at": "2024-01-15T10:00:00.000000+00:00",
+        "truncated": false,
+        "attachments": [],
+        "files": []
+      },
+      {
+        "uuid": "msg-002",
+        "text": "Use type hints and write comprehensive tests.",
+        "sender": "assistant",
+        "index": 1,
+        "created_at": "2024-01-15T10:00:30.000000+00:00",
+        "updated_at": "2024-01-15T10:00:30.000000+00:00",
+        "truncated": false,
+        "attachments": [],
+        "files": []
+      },
+      {
+        "uuid": "msg-003",
+        "text": "Can you give me an example of type hints?",
+        "sender": "human",
+        "index": 2,
+        "created_at": "2024-01-15T10:01:00.000000+00:00",
+        "updated_at": "2024-01-15T10:01:00.000000+00:00",
+        "truncated": false,
+        "attachments": [],
+        "files": []
+      },
+      {
+        "uuid": "msg-004",
+        "text": "Sure! Here is an example: def greet(name: str) -> str: return f'Hello, {name}'",
+        "sender": "assistant",
+        "index": 3,
+        "created_at": "2024-01-15T10:01:30.000000+00:00",
+        "updated_at": "2024-01-15T10:01:30.000000+00:00",
+        "truncated": false,
+        "attachments": [],
+        "files": []
+      }
+    ]
+  },
+  {
+    "uuid": "conv-claude-002",
+    "name": null,
+    "created_at": "2024-01-16T08:00:00.000000+00:00",
+    "updated_at": "2024-01-16T08:01:00.000000+00:00",
+    "chat_messages": [
+      {
+        "uuid": "msg-005",
+        "text": "What is 2 + 2?",
+        "sender": "human",
+        "index": 0,
+        "created_at": "2024-01-16T08:00:00.000000+00:00",
+        "updated_at": "2024-01-16T08:00:00.000000+00:00",
+        "truncated": false,
+        "attachments": [],
+        "files": []
+      },
+      {
+        "uuid": "msg-006",
+        "text": "4",
+        "sender": "assistant",
+        "index": 1,
+        "created_at": null,
+        "updated_at": null,
+        "truncated": false,
+        "attachments": [],
+        "files": []
+      }
+    ]
+  }
+]
