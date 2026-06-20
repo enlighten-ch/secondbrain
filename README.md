@@ -392,3 +392,4 @@ pytest tests/test_cli.py -v
 # Install with dev dependencies
 pip install -e ".[dev]"
 ```
+# secondbrain
