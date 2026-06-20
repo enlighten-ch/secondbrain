@@ -12,7 +12,7 @@ from click.testing import CliRunner
 
 from secondbrain_agent.cli import (
     _build_llm_provider,
-    _classification_reason,
+    _format_classification_result,
     _llm_model_name,
     main,
 )
@@ -167,7 +167,7 @@ class TestScanAdditional:
 
 
 class TestClassificationCommands:
-    def test_classification_reason_includes_decision_context(self):
+    def test_classification_result_output_includes_decision_context(self):
         decision = LinkDecision(
             status="candidate",
             method="claude_category_proposal",
@@ -177,13 +177,22 @@ class TestClassificationCommands:
             rationale="Existing areas were insufficient, so a new area candidate is recommended.",
         )
 
-        reason = _classification_reason(decision)
+        output = _format_classification_result(
+            decision,
+            Path("summaries/note.md"),
+            outputs=["Knowledge Systems.md"],
+        )
 
-        assert "method=claude_category_proposal" in reason
-        assert "confidence=0.91" in reason
-        assert "matches=project:secondbrain 0.88" in reason
-        assert "new=area:Knowledge Systems 0.91" in reason
-        assert "reason=Existing areas were insufficient" in reason
+        assert "[분류결과]" in output
+        assert "노트: summaries/note.md" in output
+        assert "상태: candidate" in output
+        assert "방법: claude_category_proposal" in output
+        assert "project: secondbrain (existing, confidence=0.88)" in output
+        assert "area: Knowledge Systems (new, confidence=0.91)" in output
+        assert "결과:" in output
+        assert "Knowledge Systems.md" in output
+        assert "Rationale:" in output
+        assert "overall: Existing areas were insufficient" in output
 
     def test_classify_notes_dry_run_does_not_require_api_keys(self, tmp_path):
         cfg = _make_config(tmp_path)

@@ -636,3 +636,17 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Summary sections that feed future permanent notes must contain enough reusable detail at generation time; terse labels force future agents back to raw notes
 ---
+
+## 2026-06-20 - S038
+- Improved classification terminal output:
+  - Replaced compact one-line `[link]` / `[candidate]` / `[needs review]` output with a readable `[분류결과]` block
+  - Each classified note now prints note path, status, method, classified axes, confidence, output links/candidate files, and rationale
+  - Existing domain matches and newly proposed domains are shown per axis with separate confidence values
+- Added regression coverage:
+  - CLI formatting test verifies note name, status, method, axis confidence, output, and rationale are present
+- Tests run:
+  - `pytest tests/test_cli.py::TestClassificationCommands` — 4 passed
+  - `pytest` — 563 passed
+- **Learnings for future iterations:**
+  - Classification output should be optimized for operator review; one-line machine-style status strings hide the exact axis/confidence reasoning users need
+---

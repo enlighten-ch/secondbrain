@@ -902,7 +902,6 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
             **thresholds,
         )
         rel = note_path.relative_to(vault_path)
-        reason = _classification_reason(decision)
         if decision.status == "linked":
             links = apply_link_decision(
                 note_path,
@@ -913,10 +912,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                 dry_run=dry_run,
             )
             linked += 1
-            click.echo(
-                f"  [link] {rel} → {', '.join(links) if links else '(none)'} "
-                f"({reason})"
-            )
+            click.echo(_format_classification_result(decision, rel, outputs=links))
         elif decision.status == "candidate":
             paths = write_category_candidates(
                 vault_path,
@@ -934,10 +930,10 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                     axes=classification_axes,
                     vault_path=vault_path,
                     dry_run=False,
-                )
+            )
             candidates += 1
-            names = ", ".join(p.name for p in paths) if paths else "(none)"
-            click.echo(f"  [candidate] {rel} → {names} ({reason})")
+            outputs = [p.name for p in paths] if paths else ["(none)"]
+            click.echo(_format_classification_result(decision, rel, outputs=outputs))
         else:
             if not dry_run:
                 apply_link_decision(
@@ -949,7 +945,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                     dry_run=False,
                 )
             review += 1
-            click.echo(f"  [needs review] {rel} ({reason})")
+            click.echo(_format_classification_result(decision, rel))
 
         if not dry_run:
             write_decision_log(
@@ -972,24 +968,49 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
     )
 
 
-def _classification_reason(decision) -> str:
-    parts = [f"method={decision.method}", f"confidence={decision.confidence:.2f}"]
+def _format_classification_result(
+    decision,
+    note_path: Path,
+    *,
+    outputs: list[str] | None = None,
+) -> str:
+    lines = [
+        "[분류결과]",
+        f"노트: {note_path}",
+        f"상태: {decision.status}",
+        f"방법: {decision.method}",
+        "분류 축:",
+    ]
     if decision.matches:
-        matches = ", ".join(
-            f"{match.kind}:{match.title} {match.confidence:.2f}"
-            for match in decision.matches
-        )
-        parts.append(f"matches={matches}")
+        for match in decision.matches:
+            lines.append(
+                f"  - {match.kind}: {match.title} "
+                f"(existing, confidence={match.confidence:.2f})"
+            )
     if decision.new_categories:
-        candidates = ", ".join(
-            f"{proposal.kind}:{proposal.title} {proposal.confidence:.2f}"
-            for proposal in decision.new_categories
-        )
-        parts.append(f"new={candidates}")
+        for proposal in decision.new_categories:
+            lines.append(
+                f"  - {proposal.kind}: {proposal.title} "
+                f"(new, confidence={proposal.confidence:.2f})"
+            )
+    if not decision.matches and not decision.new_categories:
+        lines.append("  - (none)")
+    if outputs:
+        lines.extend(["결과:", *[f"  - {output}" for output in outputs if output]])
+    lines.append("Rationale:")
+    axis_rationales = [
+        (item.kind, item.rationale)
+        for item in [*decision.matches, *decision.new_categories]
+        if item.rationale
+    ]
+    if axis_rationales:
+        for kind, rationale in axis_rationales:
+            lines.append(f"  - {kind}: {' '.join(str(rationale).split())}")
     if decision.rationale:
-        rationale = " ".join(str(decision.rationale).split())
-        parts.append(f"reason={rationale[:160]}")
-    return "; ".join(parts)
+        lines.append(f"  - overall: {' '.join(str(decision.rationale).split())}")
+    if not axis_rationales and not decision.rationale:
+        lines.append("  - (none)")
+    return "\n".join(lines) + "\n"
 
 
 @main.command(name="review-categories")
