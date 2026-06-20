@@ -748,6 +748,7 @@ def apply_link_decision(
 
     fm, body = read_note(note_path)
     links_by_axis: dict[str, list[str]] = {}
+    titles_by_axis = _decision_titles_by_axis(decision, resolved_axes, catalog)
     for axis in resolved_axes:
         axis_links = [
             link
@@ -761,9 +762,15 @@ def apply_link_decision(
         axis.link_field: links_by_axis.get(axis.key, [])
         for axis in resolved_axes
     }
+    scalar_axis_frontmatter = {
+        axis.key: titles_by_axis[axis.key][0]
+        for axis in resolved_axes
+        if links_by_axis.get(axis.key) and titles_by_axis.get(axis.key)
+    }
     fm.update(
         {
             **axis_frontmatter,
+            **scalar_axis_frontmatter,
             "classification_status": decision.status,
             "classification_method": decision.method,
             "classification_confidence": round(decision.confidence, 3),
@@ -780,6 +787,26 @@ def apply_link_decision(
     )
     write_note(note_path, fm, body)
     return links
+
+
+def _decision_titles_by_axis(
+    decision: LinkDecision,
+    axes: Iterable[ClassificationAxis],
+    catalog: DomainCatalog,
+) -> dict[str, list[str]]:
+    axis_keys = {axis.key for axis in axes}
+    titles_by_axis: dict[str, list[str]] = {axis_key: [] for axis_key in axis_keys}
+    for match in _validated_matches(decision.matches, catalog):
+        if match.kind in axis_keys:
+            titles_by_axis[match.kind].append(match.title)
+    if decision.status == "linked":
+        for proposal in decision.new_categories:
+            if proposal.kind in axis_keys:
+                titles_by_axis[proposal.kind].append(proposal.title)
+    return {
+        axis_key: _unique(titles)
+        for axis_key, titles in titles_by_axis.items()
+    }
 
 
 def _catalog_vault_path(catalog: DomainCatalog) -> Path | None:

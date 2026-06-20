@@ -97,7 +97,12 @@ def test_classify_note_auto_links_existing_domains(tmp_path: Path) -> None:
     _write_note(vault / "20_Areas" / "Knowledge Management.md", {"title": "Knowledge Management"})
     summary = _write_note(
         vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
-        {"type": "ai-chat-summary", "title": "Remote LLM setup"},
+        {
+            "type": "ai-chat-summary",
+            "title": "Remote LLM setup",
+            "project": "unknown",
+            "area": "unknown",
+        },
         "# Remote LLM setup\n\n## 프로젝트 연결\n\n- **Project:** unknown\n",
     )
     catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
@@ -130,7 +135,10 @@ def test_classify_note_auto_links_existing_domains(tmp_path: Path) -> None:
     assert decision.status == "linked"
     assert links == ["[[10_Projects/secondbrain]]", "[[20_Areas/Knowledge Management]]"]
     assert fm["classification_status"] == "linked"
+    assert fm["project"] == "secondbrain"
+    assert fm["area"] == "Knowledge Management"
     assert fm["project_links"] == ["[[10_Projects/secondbrain]]"]
+    assert fm["area_links"] == ["[[20_Areas/Knowledge Management]]"]
     assert "### Projects" in body
     assert "[[20_Areas/Knowledge Management]]" in body
 
@@ -243,6 +251,7 @@ def test_classify_note_links_high_confidence_even_when_escalation_misses_axis(tm
     assert decision.method == "claude_escalated"
     assert links == ["[[10_Projects/secondbrain]]"]
     assert fm["classification_status"] == "linked"
+    assert fm["project"] == "secondbrain"
     assert fm["project_links"] == ["[[10_Projects/secondbrain]]"]
     assert fm["area_links"] == []
     assert "Missing classification axes: area." in fm["classification_rationale"]
@@ -337,6 +346,8 @@ def test_claude_high_confidence_new_categories_auto_create_domains_and_link(tmp_
     assert (vault / "10_Projects" / "Remote-LLM-Infrastructure.md").exists()
     assert (vault / "20_Areas" / "AI-Operations.md").exists()
     assert summary_fm["classification_status"] == "linked"
+    assert summary_fm["project"] == "Remote LLM Infrastructure"
+    assert summary_fm["area"] == "AI Operations"
     assert summary_fm["project_links"] == ["[[10_Projects/Remote-LLM-Infrastructure]]"]
     assert summary_fm["area_links"] == ["[[20_Areas/AI-Operations]]"]
     assert "### Projects" in body

@@ -263,6 +263,8 @@ secondbrain-agent classify-notes --limit 20
 When a note is linked, the agent updates frontmatter:
 
 ```yaml
+project: secondbrain
+area: Knowledge Management
 project_links:
   - "[[10_Projects/secondbrain]]"
 area_links:

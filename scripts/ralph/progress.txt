@@ -723,3 +723,19 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Vault migration helpers should share the same dry-run and explicit skip-reason behavior so large Obsidian edits are auditable before writing
 ---
+
+## 2026-06-20 - S043
+- Fixed classification frontmatter updates:
+  - `apply_link_decision(...)` now updates scalar `project` / `area` frontmatter fields when a linked classification provides those axes
+  - Existing `project_links` / `area_links` behavior is preserved
+  - Missing axes are not overwritten, so partial high-confidence classifications do not fabricate an Area or Project value
+- Root cause confirmed:
+  - Summary notes are initially rendered with `project: unknown` and `area: unknown` when the older conversation classifier has no configured match
+  - The KG classification pass previously updated only link fields and the body section, leaving those scalar fields unchanged
+- Added regression coverage:
+  - Existing-domain linking updates `project`, `area`, `project_links`, and `area_links`
+  - High-confidence partial linking updates the available scalar axis without forcing the missing axis
+  - Auto-created domains update scalar Project/Area fields as well as links
+- **Learnings for future iterations:**
+  - Obsidian metadata compatibility fields and graph link fields need to be updated together; otherwise Dataview and graph views can disagree about classification state
+---

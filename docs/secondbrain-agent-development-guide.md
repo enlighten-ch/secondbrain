@@ -257,6 +257,8 @@ Area
 따라서 하나의 summary note는 동시에 다음처럼 연결될 수 있다.
 
 ```yaml
+project: secondbrain
+area: Knowledge Management
 project_links:
   - "[[10_Projects/secondbrain]]"
 area_links:
