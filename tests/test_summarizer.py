@@ -280,11 +280,15 @@ class TestBuildPrompt:
         conv = _make_conv()
         prompt = _build_prompt(conv)
         assert "## 장기 지식 후보" in prompt
+        assert "self-contained" in prompt
+        assert "without opening the original raw note" in prompt
 
     def test_prompt_requests_permanent_note_section(self):
         conv = _make_conv()
         prompt = _build_prompt(conv)
         assert "## Permanent Note 후보" in prompt
+        assert "candidate note drafts" in prompt
+        assert "without consulting the original raw note" in prompt
 
     def test_prompt_empty_conversation(self):
         conv = Conversation(source="x", source_id="y", title="Empty", created_at=_DT)
@@ -347,7 +351,7 @@ class TestRenderSummaryNoteFrontmatter:
     def test_frontmatter_has_title(self):
         conv = _make_conv()
         note = render_summary_note(conv, _CANNED_SUMMARY)
-        assert 'title: "Test Conversation"' in note
+        assert 'title: "Test Conversation - Summary"' in note
 
     def test_frontmatter_has_created(self):
         conv = _make_conv()

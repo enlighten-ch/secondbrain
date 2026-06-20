@@ -26,10 +26,18 @@ Respond with exactly this structure (use the exact headings):
 [Bullet list of the most important takeaways, decisions, or patterns]
 
 ## 장기 지식 후보
-[Bullet list of concepts or patterns worth preserving long-term, or "없음" if none]
+[Bullet list of reusable knowledge candidates. Each bullet must be self-contained:
+state the concept, explain the reusable detail, include important constraints,
+examples, commands, parameters, or decision criteria when available. The reader
+should be able to reuse the knowledge without opening the original raw note.
+Write "없음" if there is no reusable knowledge.]
 
 ## Permanent Note 후보
-[If a core idea is worth a permanent evergreen note, describe it in one sentence; otherwise write "없음"]
+[If a core idea is worth a permanent evergreen note, write one or more
+self-contained candidate note drafts. For each candidate include a candidate
+title, the core idea, when to use it, key details/steps, and any caveats or
+open questions. The candidate must be detailed enough to become an evergreen
+note without consulting the original raw note. Otherwise write "없음".]
 """
 
 
@@ -48,6 +56,10 @@ def _format_tags_yaml(tags: list[str]) -> str:
 def summarize_conversation(conv: Conversation, provider: LLMProvider) -> str:
     """Return LLM-generated summary text for a conversation."""
     return provider.complete(_build_prompt(conv))
+
+
+def _summary_note_title(conv: Conversation) -> str:
+    return f"{conv.title} - Summary"
 
 
 def render_summary_note(
@@ -69,6 +81,7 @@ def render_summary_note(
     tags_yaml = _format_tags_yaml(tags)
     source_link = f"[[{raw_note_path}]]" if raw_note_path else ""
     action_block = render_action_items_markdown(action_items or [])
+    note_title = _summary_note_title(conv)
 
     lines = [
         "---",
@@ -76,7 +89,7 @@ def render_summary_note(
         f"source: {source_link}",
         f"source_platform: {conv.source}",
         f"source_id: {conv.source_id}",
-        f'title: "{conv.title}"',
+        f'title: "{note_title}"',
         f"created: {conv.created_at.isoformat()}",
         "status: review",
         f"project: {project}",
@@ -87,7 +100,7 @@ def render_summary_note(
         f"confidence: {confidence:.2f}",
         "---",
         "",
-        f"# {conv.title} - Summary",
+        f"# {note_title}",
         "",
         summary.strip(),
         "",

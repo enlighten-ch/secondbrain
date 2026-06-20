@@ -172,10 +172,20 @@ secondbrain-agent process --limit 5
 For each unprocessed raw note:
 
 - **Privacy check**: If the conversation triggers sensitivity detection and `privacy.skip_if_sensitive: true` is set, a [Needs_Review](#privacy-and-needs_review-behavior) note is written instead of a summary.
-- **Summarization**: The LLM generates a Korean-section summary note with: 핵심 요약, 중요한 인사이트, 실행할 일, 프로젝트 연결, 장기 지식 후보, Permanent Note 후보.
+- **Summarization**: The LLM generates a Korean-section summary note with: 핵심 요약, 중요한 인사이트, 실행할 일, 프로젝트 연결, 장기 지식 후보, Permanent Note 후보. Long-term knowledge and permanent note candidate sections are prompted to be self-contained so they can be reused without reopening the raw note.
+- **Title metadata**: Summary note frontmatter `title` is written from the note H1, for example `Conversation Title - Summary`.
 - **Classification**: Each conversation is classified with project, area, tags, note_type, permanent_candidate, sensitivity, and confidence.
 - **Bidirectional linking**: The raw note frontmatter is updated with `status: processed`, `summary_note`, `processed_at`, and `sensitivity`. The summary note links back to the raw note.
 - **Action items**: Action items extracted by the LLM are rendered as Markdown checkboxes in the summary note.
+
+To backfill existing notes that are missing frontmatter titles, use the helper:
+
+```bash
+python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --dry-run
+python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries
+```
+
+By default it only fills missing `title` values from the first body line. Add `--overwrite` only when you intentionally want to replace existing titles.
 
 ### Scan for new exports
 

@@ -208,10 +208,19 @@ secondbrain-agent process --limit 5
 7. summary note 저장
 8. raw note에 `status: processed`, `summary_note` 기록
 
+summary note의 frontmatter `title`은 본문 첫 H1과 동일한 제목을 기록한다. 장기 지식 후보와 Permanent Note 후보는 원본 raw note를 다시 열지 않고도 재사용할 수 있도록 개념, 절차, 제약, 예시, caveat를 포함한 self-contained 내용으로 생성한다.
+
 결과:
 
 ```text
 30_Resources/AI_Chat_Summaries/
+```
+
+기존 summary note에 `title`이 빠져 있으면 helper로 첫 번째 본문 줄/H1을 title에 채울 수 있다.
+
+```bash
+python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --dry-run
+python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries
 ```
 
 ### 5.3 Classify Notes

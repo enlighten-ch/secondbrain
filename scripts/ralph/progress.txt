@@ -613,3 +613,26 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Candidate creation must be bounded to review-level confidence only; auto-level confidence should update the KG directly and mark the source summary linked
 ---
+
+## 2026-06-20 - S037
+- Improved summary note title handling:
+  - New summary notes now write frontmatter `title` from the note H1 value
+  - The rendered H1 and frontmatter title both use `Conversation Title - Summary`
+- Strengthened summary prompt reuse quality:
+  - `## 장기 지식 후보` now asks for self-contained reusable knowledge with details, constraints, examples, commands, parameters, or decision criteria
+  - `## Permanent Note 후보` now asks for candidate note drafts with title, core idea, usage context, key details/steps, caveats, and open questions
+  - The prompt explicitly says these sections should be reusable without consulting the original raw note
+- Added helper for existing notes:
+  - `scripts/backfill_note_titles.py` fills missing frontmatter `title` values from the first body line/H1
+  - Default behavior preserves existing titles; `--overwrite` replaces them intentionally
+  - `--dry-run` previews updates without writing
+- Added regression coverage:
+  - Summary prompt includes self-contained knowledge requirements
+  - Summary frontmatter title matches the rendered H1
+  - Backfill helper fills, preserves, overwrites, and dry-runs title updates correctly
+- Tests run:
+  - `pytest tests/test_summarizer.py tests/test_backfill_note_titles.py` — 68 passed
+  - `pytest` — 563 passed
+- **Learnings for future iterations:**
+  - Summary sections that feed future permanent notes must contain enough reusable detail at generation time; terse labels force future agents back to raw notes
+---
