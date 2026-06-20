@@ -242,6 +242,31 @@ area_links:
   - "[[20_Areas/Knowledge Management]]"
 ```
 
+분류 축 자체도 policy의 일부이다. `classification.axes`에 축을 추가하면 향후 `topic`, `system`, `priority`, `lifecycle` 같은 다른 분류 기준도 같은 방식으로 다룰 수 있다.
+
+```yaml
+classification:
+  axes:
+    - key: "project"
+      label: "Projects"
+      dirs:
+        - "10_Projects"
+      target_dir: "10_Projects"
+      link_field: "project_links"
+      candidate_field: "candidate_project"
+      corrected_field: "corrected_project"
+    - key: "area"
+      label: "Areas"
+      dirs:
+        - "20_Areas"
+      target_dir: "20_Areas"
+      link_field: "area_links"
+      candidate_field: "candidate_area"
+      corrected_field: "corrected_area"
+```
+
+상위 모델의 `review-policy`는 threshold뿐 아니라 이 axes 구조 자체도 개선 대상으로 다룰 수 있다.
+
 초기 정책:
 
 ```text
@@ -302,16 +327,19 @@ candidate note 예:
 type: category_candidate
 status: pending
 decision: pending
-candidate_kind: project
-proposed_title: Remote LLM Infrastructure
+candidate_project: Remote LLM Infrastructure
+candidate_area:
+corrected_project:
+corrected_area:
+confidence_project: 0.86
+confidence_area:
+rationale_project: "원격 LLM 연결과 SSH tunnel 운영 주제가 반복적으로 등장함."
+rationale_area:
 target_dir: 10_Projects
-confidence: 0.86
 proposed_by: claude_category_proposal
 related_notes:
   - "[[30_Resources/AI_Chat_Summaries/SSH Tunnel Summary]]"
 user_feedback:
-corrected_title:
-corrected_kind:
 ---
 ```
 
@@ -336,8 +364,7 @@ user_feedback: "별도 project가 아니라 secondbrain 구현 세부사항임."
 
 ```yaml
 decision: correct
-corrected_title: secondbrain
-corrected_kind: project
+corrected_project: secondbrain
 user_feedback: "secondbrain 하위 구현 주제로 분류."
 ```
 
@@ -534,7 +561,7 @@ Obsidian에서:
 
 1. `Category Review.md` 확인
 2. candidate note의 `decision` 수정
-3. 필요한 경우 `user_feedback`, `corrected_title`, `corrected_kind` 작성
+3. 필요한 경우 `user_feedback`, `corrected_project`, `corrected_area` 작성
 
 그 후:
 

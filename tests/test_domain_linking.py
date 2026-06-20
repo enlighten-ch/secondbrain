@@ -10,6 +10,7 @@ from secondbrain_agent.domain_linking import (
     apply_feedback,
     apply_link_decision,
     apply_policy,
+    axes_from_config,
     build_domain_catalog,
     candidate_summary_notes,
     classify_note,
@@ -62,6 +63,32 @@ def test_build_domain_catalog_reads_project_and_area_notes(tmp_path: Path) -> No
 
     assert catalog.find("secondbrain", "project").wikilink == "[[10_Projects/secondbrain]]"
     assert catalog.find("[[20_Areas/Knowledge Management]]", "area").title == "Knowledge Management"
+
+
+def test_build_domain_catalog_uses_configured_axes(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "50_Topics" / "LLM.md", {"title": "LLM"})
+    axes = axes_from_config(
+        {
+            "axes": [
+                {
+                    "key": "topic",
+                    "label": "Topics",
+                    "dirs": ["50_Topics"],
+                    "target_dir": "50_Topics",
+                    "link_field": "topic_links",
+                    "candidate_field": "candidate_topic",
+                    "corrected_field": "corrected_topic",
+                    "description": "Reusable subject matter.",
+                }
+            ]
+        }
+    )
+
+    catalog = build_domain_catalog(vault, axes=axes)
+
+    assert catalog.find("LLM", "topic").wikilink == "[[50_Topics/LLM]]"
+    assert axes[0].candidate_field == "candidate_topic"
 
 
 def test_classify_note_auto_links_existing_domains(tmp_path: Path) -> None:
@@ -160,7 +187,8 @@ def test_classify_note_escalates_when_only_one_axis_is_confident(tmp_path: Path)
     assert {match.kind for match in decision.matches} == {"project", "area"}
     assert len(remote.prompts) == 1
     assert len(claude.prompts) == 1
-    assert "Projects and Areas are not mutually exclusive" in remote.prompts[0]
+    assert "Classification axes are not mutually exclusive" in remote.prompts[0]
+    assert '"candidate_field": "candidate_project"' in remote.prompts[0]
 
 
 def test_classify_note_handles_yaml_datetime_frontmatter(tmp_path: Path) -> None:
@@ -237,6 +265,12 @@ def test_claude_new_category_writes_candidate_and_apply_feedback_approves(tmp_pa
     assert paths[0].exists()
 
     fm, body = read_note(paths[0])
+    assert "candidate_kind" not in fm
+    assert "proposed_title" not in fm
+    assert fm["candidate_project"] == "Remote LLM Infrastructure"
+    assert fm["candidate_area"] is None
+    assert fm["corrected_project"] is None
+    assert fm["corrected_area"] is None
     fm["decision"] = "approve"
     paths[0].write_text(
         "---\n"
@@ -283,8 +317,9 @@ def test_review_categories_writes_dashboard(tmp_path: Path) -> None:
         {
             "type": "category_candidate",
             "status": "pending",
-            "candidate_kind": "project",
-            "confidence": 0.84,
+            "candidate_project": "New Domain",
+            "candidate_area": None,
+            "confidence_project": 0.84,
         },
     )
 
@@ -295,7 +330,9 @@ def test_review_categories_writes_dashboard(tmp_path: Path) -> None:
     )
 
     assert out.exists()
-    assert "[[00_Inbox/Category_Candidates/New Domain]]" in out.read_text(encoding="utf-8")
+    text = out.read_text(encoding="utf-8")
+    assert "[[00_Inbox/Category_Candidates/New Domain]]" in text
+    assert "project: New Domain" in text
 
 
 def test_review_policy_and_apply_policy(tmp_path: Path) -> None:

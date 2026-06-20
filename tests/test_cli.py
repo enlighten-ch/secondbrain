@@ -162,8 +162,17 @@ class TestClassificationCommands:
         cfg = _make_config(tmp_path)
         cfg["classification"] = {
             "target_dirs": ["summaries"],
-            "project_dirs": ["projects"],
-            "area_dirs": ["areas"],
+            "axes": [
+                {
+                    "key": "project",
+                    "label": "Projects",
+                    "dirs": ["projects"],
+                    "target_dir": "projects",
+                    "link_field": "project_links",
+                    "candidate_field": "candidate_project",
+                    "corrected_field": "corrected_project",
+                }
+            ],
             "excluded_dirs": [],
             "thresholds": {
                 "remote_auto_link": 0.82,
@@ -219,8 +228,9 @@ class TestClassificationCommands:
             "---\n"
             "type: category_candidate\n"
             "status: pending\n"
-            "candidate_kind: project\n"
-            "confidence: 0.9\n"
+            "candidate_project: New Domain\n"
+            "candidate_area:\n"
+            "confidence_project: 0.9\n"
             "---\n"
             "# New Domain\n",
             encoding="utf-8",

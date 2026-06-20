@@ -532,3 +532,25 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Project and Area should be modeled as orthogonal dimensions in both prompt design and confidence policy
 ---
+
+## 2026-06-20 - S033
+- Reworked category candidate schema and classification axes:
+  - Removed dependence on single `candidate_kind` / `proposed_title` candidate shape
+  - Candidate notes now use per-axis fields such as `candidate_project`, `candidate_area`, `corrected_project`, and `corrected_area`
+  - `classification.axes` config now defines each independent classification axis, including dirs, target dir, link field, candidate field, corrected field, label, and description
+  - Domain catalog building, prompt construction, link writing, category candidate writing, review dashboard, and feedback application now accept configured axes
+- Treated classification criteria as policy:
+  - `review-policy` prompt now tells Claude it may recommend threshold changes and axis additions/removals/renames/splits/merges
+  - Current policy passed to Claude now includes configured axes, not just thresholds
+- Updated docs:
+  - README documents `classification.axes`
+  - Obsidian development guide explains axes as policy and updates candidate note examples
+- Added regression coverage:
+  - Configured custom axis can build a catalog
+  - Candidate notes expose `candidate_project`/`candidate_area` fields and omit legacy `candidate_kind`/`proposed_title`
+- Tests run:
+  - `pytest tests/test_domain_linking.py tests/test_cli.py::TestClassificationCommands` — 12 passed
+  - `pytest` — 556 passed
+- **Learnings for future iterations:**
+  - Category review files must expose every configured axis independently; single-kind candidate metadata collapses the model back into mutually exclusive buckets
+---

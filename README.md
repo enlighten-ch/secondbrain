@@ -191,6 +191,25 @@ Checks `importer.imports_dir` for unrecognized or unimported export files.
 
 The classification workflow turns summary notes into Obsidian KG nodes by linking them to existing Project and Area notes. Project and Area are independent axes: a single note can belong to both an active Project and an ongoing Area at the same time. Raw chat notes keep their source links but are excluded from KG classification targets by default.
 
+Classification axes are configured in `classification.axes`. Each axis defines where existing category notes live, which frontmatter link field to write, and which candidate/correction fields users edit during review. This keeps Project/Area as the initial two axes while allowing later axes such as topic, system, priority, or lifecycle.
+
+```yaml
+classification:
+  axes:
+    - key: "project"
+      dirs: ["10_Projects"]
+      target_dir: "10_Projects"
+      link_field: "project_links"
+      candidate_field: "candidate_project"
+      corrected_field: "corrected_project"
+    - key: "area"
+      dirs: ["20_Areas"]
+      target_dir: "20_Areas"
+      link_field: "area_links"
+      candidate_field: "candidate_area"
+      corrected_field: "corrected_area"
+```
+
 Initial policy:
 
 ```text
@@ -244,6 +263,15 @@ secondbrain-agent review-categories
 
 In Obsidian, approve/reject/correct a candidate by editing frontmatter:
 
+Candidate notes use one field per configured classification axis:
+
+```yaml
+candidate_project: Remote LLM Infrastructure
+candidate_area:
+corrected_project:
+corrected_area:
+```
+
 ```yaml
 decision: approve
 ```
@@ -255,8 +283,7 @@ user_feedback: "별도 project가 아니라 secondbrain 구현 세부사항임."
 
 ```yaml
 decision: correct
-corrected_title: secondbrain
-corrected_kind: project
+corrected_project: secondbrain
 user_feedback: "secondbrain 하위 구현 주제로 분류."
 ```
 

@@ -88,10 +88,27 @@ classification:
     - "30_Resources/AI_Chat_Summaries"
     - "40_Permanent/Candidates"
     - "30_Resources/Syntheses"
-  project_dirs:
-    - "10_Projects"
-  area_dirs:
-    - "20_Areas"
+  # Classification axes are independent policy dimensions.
+  # Add more axes here later, for example "topic", "system", or "priority".
+  axes:
+    - key: "project"
+      label: "Projects"
+      description: "Active outcomes, workstreams, or deliverables."
+      dirs:
+        - "10_Projects"
+      target_dir: "10_Projects"
+      link_field: "project_links"
+      candidate_field: "candidate_project"
+      corrected_field: "corrected_project"
+    - key: "area"
+      label: "Areas"
+      description: "Ongoing responsibilities, interests, or knowledge domains."
+      dirs:
+        - "20_Areas"
+      target_dir: "20_Areas"
+      link_field: "area_links"
+      candidate_field: "candidate_area"
+      corrected_field: "corrected_area"
   excluded_dirs:
     - "00_Inbox/AI_Chats/Raw"
     - "00_Inbox/AI_Chats/Needs_Review"

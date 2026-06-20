@@ -28,6 +28,7 @@ from secondbrain_agent.domain_linking import (
     apply_feedback as apply_category_feedback,
     apply_link_decision,
     apply_policy as apply_classification_policy,
+    axes_from_config,
     build_domain_catalog,
     candidate_summary_notes,
     classify_note,
@@ -711,8 +712,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
     vault_path, classification_cfg, classification_dir, candidates_dir = _classification_paths(cfg)
     target_dirs = _required_list(classification_cfg, "target_dirs", "classification")
     excluded_dirs = _required_list(classification_cfg, "excluded_dirs", "classification")
-    project_dirs = _required_list(classification_cfg, "project_dirs", "classification")
-    area_dirs = _required_list(classification_cfg, "area_dirs", "classification")
+    classification_axes = axes_from_config(classification_cfg)
     thresholds = _classification_thresholds(classification_cfg)
 
     notes = candidate_summary_notes(
@@ -728,7 +728,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
     if dry_run:
         click.echo("[dry-run] Previewing classification — no files will be written.\n")
 
-    catalog = build_domain_catalog(vault_path, project_dirs, area_dirs)
+    catalog = build_domain_catalog(vault_path, axes=classification_axes)
     if dry_run:
         for note_path in notes:
             click.echo(f"  [would classify] {note_path.relative_to(vault_path)}")
@@ -764,13 +764,20 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
             note_path,
             catalog,
             primary_provider,
+            axes=classification_axes,
             claude_provider=claude_provider,
             feedback_context=feedback_context,
             **thresholds,
         )
         rel = note_path.relative_to(vault_path)
         if decision.status == "linked":
-            links = apply_link_decision(note_path, decision, catalog, dry_run=dry_run)
+            links = apply_link_decision(
+                note_path,
+                decision,
+                catalog,
+                axes=classification_axes,
+                dry_run=dry_run,
+            )
             linked += 1
             click.echo(f"  [link] {rel} → {', '.join(links) if links else '(none)'}")
         elif decision.status == "candidate":
@@ -779,16 +786,29 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                 candidates_dir,
                 note_path,
                 decision,
+                axes=classification_axes,
                 dry_run=dry_run,
             )
             if not dry_run:
-                apply_link_decision(note_path, decision, catalog, dry_run=False)
+                apply_link_decision(
+                    note_path,
+                    decision,
+                    catalog,
+                    axes=classification_axes,
+                    dry_run=False,
+                )
             candidates += 1
             names = ", ".join(p.name for p in paths) if paths else "(none)"
             click.echo(f"  [candidate] {rel} → {names}")
         else:
             if not dry_run:
-                apply_link_decision(note_path, decision, catalog, dry_run=False)
+                apply_link_decision(
+                    note_path,
+                    decision,
+                    catalog,
+                    axes=classification_axes,
+                    dry_run=False,
+                )
             review += 1
             click.echo(f"  [needs review] {rel} ({decision.confidence:.2f})")
 
@@ -821,7 +841,12 @@ def review_categories(ctx: click.Context) -> None:
     vault_path, classification_cfg, _, candidates_dir = _classification_paths(cfg)
     reviews_dir = vault_path / str(_required(classification_cfg, "reviews_dir", "classification"))
     review_path = reviews_dir / "Category Review.md"
-    out_path = write_category_review(vault_path, candidates_dir, review_path)
+    out_path = write_category_review(
+        vault_path,
+        candidates_dir,
+        review_path,
+        axes=axes_from_config(classification_cfg),
+    )
     click.echo(f"Category review written to: {out_path}")
 
 
@@ -834,14 +859,14 @@ def apply_feedback(ctx: click.Context, dry_run: bool) -> None:
     vault_path, classification_cfg, classification_dir, candidates_dir = _classification_paths(cfg)
     catalog = build_domain_catalog(
         vault_path,
-        _required_list(classification_cfg, "project_dirs", "classification"),
-        _required_list(classification_cfg, "area_dirs", "classification"),
+        axes=axes_from_config(classification_cfg),
     )
     actions = apply_category_feedback(
         vault_path,
         candidates_dir,
         classification_dir,
         catalog,
+        axes=axes_from_config(classification_cfg),
         dry_run=dry_run,
     )
     if not actions:
@@ -864,6 +889,7 @@ def review_policy(ctx: click.Context, dry_run: bool) -> None:
     current_policy = {
         "thresholds": _classification_thresholds(classification_cfg),
         "policy_version": classification_cfg.get("policy_version", "v1"),
+        "axes": [axis.prompt_payload() for axis in axes_from_config(classification_cfg)],
     }
     out_path = write_policy_review(
         provider,

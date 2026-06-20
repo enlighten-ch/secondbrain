@@ -21,6 +21,30 @@ _H1_RE = re.compile(r"^#\s+(.+)", re.MULTILINE)
 
 
 @dataclass(frozen=True)
+class ClassificationAxis:
+    key: str
+    label: str
+    dirs: list[str]
+    target_dir: str
+    link_field: str
+    candidate_field: str
+    corrected_field: str
+    description: str = ""
+
+    def prompt_payload(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "label": self.label,
+            "dirs": self.dirs,
+            "target_dir": self.target_dir,
+            "link_field": self.link_field,
+            "candidate_field": self.candidate_field,
+            "corrected_field": self.corrected_field,
+            "description": self.description,
+        }
+
+
+@dataclass(frozen=True)
 class Domain:
     kind: str
     title: str
@@ -103,6 +127,76 @@ class LinkDecision:
     rationale: str = ""
 
 
+def axes_from_config(classification_cfg: dict[str, Any]) -> list[ClassificationAxis]:
+    raw_axes = classification_cfg.get("axes") or []
+    axes = []
+    if isinstance(raw_axes, list):
+        for raw in raw_axes:
+            if not isinstance(raw, dict):
+                continue
+            key = str(raw.get("key") or "").strip()
+            if not key:
+                continue
+            dirs = raw.get("dirs") or raw.get("source_dirs") or []
+            if isinstance(dirs, str):
+                dirs = [dirs]
+            if not isinstance(dirs, list):
+                dirs = []
+            target_dir = str(raw.get("target_dir") or (dirs[0] if dirs else ""))
+            axes.append(
+                ClassificationAxis(
+                    key=key,
+                    label=str(raw.get("label") or key.title()),
+                    dirs=[str(d) for d in dirs],
+                    target_dir=target_dir,
+                    link_field=str(raw.get("link_field") or f"{key}_links"),
+                    candidate_field=str(raw.get("candidate_field") or f"candidate_{key}"),
+                    corrected_field=str(raw.get("corrected_field") or f"corrected_{key}"),
+                    description=str(raw.get("description") or ""),
+                )
+            )
+    if axes:
+        return axes
+    return legacy_axes(
+        classification_cfg.get("project_dirs") or ["10_Projects"],
+        classification_cfg.get("area_dirs") or ["20_Areas"],
+    )
+
+
+def legacy_axes(
+    project_dirs: Iterable[str] = ("10_Projects",),
+    area_dirs: Iterable[str] = ("20_Areas",),
+) -> list[ClassificationAxis]:
+    project_dirs = [str(d) for d in project_dirs]
+    area_dirs = [str(d) for d in area_dirs]
+    return [
+        ClassificationAxis(
+            key="project",
+            label="Projects",
+            dirs=project_dirs,
+            target_dir=project_dirs[0] if project_dirs else "10_Projects",
+            link_field="project_links",
+            candidate_field="candidate_project",
+            corrected_field="corrected_project",
+            description="Active outcomes, workstreams, or deliverables.",
+        ),
+        ClassificationAxis(
+            key="area",
+            label="Areas",
+            dirs=area_dirs,
+            target_dir=area_dirs[0] if area_dirs else "20_Areas",
+            link_field="area_links",
+            candidate_field="candidate_area",
+            corrected_field="corrected_area",
+            description="Ongoing responsibilities, interests, or knowledge domains.",
+        ),
+    ]
+
+
+def _axis_by_key(axes: Iterable[ClassificationAxis]) -> dict[str, ClassificationAxis]:
+    return {axis.key: axis for axis in axes}
+
+
 def _normalize_title(value: str) -> str:
     value = value.strip()
     if value.startswith("[[") and value.endswith("]]"):
@@ -140,12 +234,21 @@ def write_note(path: Path, frontmatter: dict[str, Any], body: str) -> None:
 
 def build_domain_catalog(
     vault_path: Path,
-    project_dirs: Iterable[str],
-    area_dirs: Iterable[str],
+    project_dirs: Iterable[str] | None = None,
+    area_dirs: Iterable[str] | None = None,
+    axes: Iterable[ClassificationAxis] | None = None,
 ) -> DomainCatalog:
     domains: list[Domain] = []
-    for kind, dirs in (("project", project_dirs), ("area", area_dirs)):
-        for rel_dir in dirs:
+    resolved_axes = (
+        list(axes)
+        if axes is not None
+        else legacy_axes(
+            project_dirs or ("10_Projects",),
+            area_dirs or ("20_Areas",),
+        )
+    )
+    for axis in resolved_axes:
+        for rel_dir in axis.dirs:
             root = vault_path / rel_dir
             if not root.is_dir():
                 continue
@@ -165,7 +268,7 @@ def build_domain_catalog(
                 )
                 domains.append(
                     Domain(
-                        kind=kind,
+                        kind=axis.key,
                         title=title,
                         path=note_path,
                         vault_path=vault_path,
@@ -219,6 +322,7 @@ def classify_note(
     catalog: DomainCatalog,
     primary_provider: LLMProvider,
     *,
+    axes: Iterable[ClassificationAxis] | None = None,
     claude_provider: LLMProvider | None = None,
     remote_auto_link: float = 0.82,
     remote_escalate_min: float = 0.45,
@@ -226,6 +330,7 @@ def classify_note(
     claude_candidate: float = 0.75,
     feedback_context: str = "",
 ) -> LinkDecision:
+    resolved_axes = list(axes) if axes is not None else _axes_from_catalog(catalog)
     fm, body = read_note(note_path)
     note_payload = {
         "title": fm.get("title") or note_path.stem,
@@ -237,6 +342,7 @@ def classify_note(
         primary_provider,
         note_payload=note_payload,
         catalog=catalog,
+        axes=resolved_axes,
         mode="primary",
         feedback_context=feedback_context,
     )
@@ -247,7 +353,7 @@ def classify_note(
         min_confidence=remote_auto_link,
     )
     if primary_confident and (
-        _has_all_available_axes(primary_confident, catalog) or claude_provider is None
+        _has_all_available_axes(primary_confident, catalog, resolved_axes) or claude_provider is None
     ):
         return LinkDecision(
             status="linked",
@@ -270,6 +376,7 @@ def classify_note(
             claude_provider,
             note_payload=note_payload,
             catalog=catalog,
+            axes=resolved_axes,
             mode="claude_escalation",
             feedback_context=feedback_context,
         )
@@ -279,7 +386,7 @@ def classify_note(
             catalog,
             min_confidence=claude_auto_link,
         )
-        if claude_confident and _has_all_available_axes(claude_confident, catalog):
+        if claude_confident and _has_all_available_axes(claude_confident, catalog, resolved_axes):
             return LinkDecision(
                 status="linked",
                 method="claude_escalated",
@@ -324,11 +431,13 @@ def _ask_classifier(
     *,
     note_payload: dict[str, Any],
     catalog: DomainCatalog,
+    axes: Iterable[ClassificationAxis],
     mode: str,
     feedback_context: str,
 ) -> LinkDecision:
     prompt = _classification_prompt(
         note_payload=note_payload,
+        axes=[axis.prompt_payload() for axis in axes],
         domains=catalog.prompt_payload(),
         mode=mode,
         feedback_context=feedback_context,
@@ -340,31 +449,33 @@ def _ask_classifier(
 def _classification_prompt(
     *,
     note_payload: dict[str, Any],
+    axes: list[dict[str, Any]],
     domains: list[dict[str, Any]],
     mode: str,
     feedback_context: str,
 ) -> str:
+    axes_json = json.dumps(_json_safe(axes), ensure_ascii=False, indent=2)
     domains_json = json.dumps(_json_safe(domains), ensure_ascii=False, indent=2)
     note_payload_json = json.dumps(_json_safe(note_payload), ensure_ascii=False, indent=2)
     return f"""\
-You classify Obsidian summary notes along two independent axes: Projects and Areas.
+You classify Obsidian summary notes along the configured independent axes.
 
 MODE: {mode}
 
 Rules:
 - Prefer existing domains when they fit the note.
-- Projects and Areas are not mutually exclusive. A note can and often should
-  belong to both a Project and an Area at the same time.
-- Treat Projects as active outcomes or workstreams.
-- Treat Areas as ongoing responsibility, interest, or knowledge domains.
-- Evaluate the Project axis and Area axis independently.
-- Return the best existing Project matches and the best existing Area matches
-  when both axes apply.
+- Classification axes are not mutually exclusive. A note can and often should
+  belong to multiple axes at the same time.
+- Evaluate each configured axis independently.
+- Return the best existing matches for every configured axis that applies.
 - Only return existing domain titles in "matches".
 - Use "new_categories" only when the existing domains are insufficient for
   that specific axis.
 - Return JSON only. Do not include markdown fences unless unavoidable.
 - Confidence must be between 0.0 and 1.0.
+
+Configured classification axes:
+{axes_json}
 
 Existing domains:
 {domains_json}
@@ -378,11 +489,10 @@ Note to classify:
 Return exactly this JSON shape:
 {{
   "matches": [
-    {{"kind": "project", "title": "existing title", "confidence": 0.0, "rationale": "..."}},
-    {{"kind": "area", "title": "existing title", "confidence": 0.0, "rationale": "..."}}
+    {{"kind": "axis key", "title": "existing title", "confidence": 0.0, "rationale": "..."}}
   ],
   "new_categories": [
-    {{"kind": "project", "title": "new title", "confidence": 0.0, "rationale": "...", "suggested_parent": ""}}
+    {{"kind": "axis key", "title": "new title", "confidence": 0.0, "rationale": "...", "suggested_parent": ""}}
   ],
   "rationale": "short explanation"
 }}
@@ -463,12 +573,41 @@ def _top_existing_match(decision: LinkDecision, catalog: DomainCatalog) -> Domai
     return max(valid, key=lambda m: m.confidence, default=None)
 
 
-def _available_axes(catalog: DomainCatalog) -> set[str]:
-    return {domain.kind for domain in catalog.domains if domain.kind in ("project", "area")}
+def _axes_from_catalog(catalog: DomainCatalog) -> list[ClassificationAxis]:
+    keys = sorted({domain.kind for domain in catalog.domains})
+    if set(keys).issubset({"project", "area"}):
+        legacy = {axis.key: axis for axis in legacy_axes()}
+        return [legacy[key] for key in ("project", "area") if key in keys]
+    return [
+        ClassificationAxis(
+            key=key,
+            label=key.title(),
+            dirs=[],
+            target_dir="",
+            link_field=f"{key}_links",
+            candidate_field=f"candidate_{key}",
+            corrected_field=f"corrected_{key}",
+        )
+        for key in keys
+    ]
 
 
-def _has_all_available_axes(matches: list[DomainMatch], catalog: DomainCatalog) -> bool:
-    available = _available_axes(catalog)
+def _available_axes(
+    catalog: DomainCatalog,
+    axes: Iterable[ClassificationAxis] | None = None,
+) -> set[str]:
+    domain_kinds = {domain.kind for domain in catalog.domains}
+    if axes is None:
+        return domain_kinds
+    return {axis.key for axis in axes if axis.key in domain_kinds}
+
+
+def _has_all_available_axes(
+    matches: list[DomainMatch],
+    catalog: DomainCatalog,
+    axes: Iterable[ClassificationAxis] | None = None,
+) -> bool:
+    available = _available_axes(catalog, axes)
     if not available:
         return False
     matched = {match.kind for match in matches}
@@ -484,8 +623,7 @@ def _validated_matches(
     return [
         match
         for match in matches
-        if match.kind in ("project", "area")
-        and catalog.find(match.title, match.kind)
+        if catalog.find(match.title, match.kind)
         and (min_confidence is None or match.confidence >= min_confidence)
     ]
 
@@ -495,8 +633,11 @@ def apply_link_decision(
     decision: LinkDecision,
     catalog: DomainCatalog,
     *,
+    axes: Iterable[ClassificationAxis] | None = None,
     dry_run: bool = False,
 ) -> list[str]:
+    resolved_axes = list(axes) if axes is not None else _axes_from_catalog(catalog)
+    axis_map = _axis_by_key(resolved_axes)
     links = []
     for match in _validated_matches(decision.matches, catalog):
         domain = catalog.find(match.title, match.kind)
@@ -507,22 +648,23 @@ def apply_link_decision(
         return links
 
     fm, body = read_note(note_path)
-    project_links = _unique(
-        [
-            *(fm.get("project_links") or []),
-            *[link for link in links if _link_kind(link, catalog) == "project"],
+    links_by_axis: dict[str, list[str]] = {}
+    for axis in resolved_axes:
+        axis_links = [
+            link
+            for link in links
+            if _link_kind(link, catalog) == axis.key
         ]
-    )
-    area_links = _unique(
-        [
-            *(fm.get("area_links") or []),
-            *[link for link in links if _link_kind(link, catalog) == "area"],
-        ]
-    )
+        existing = _as_list(fm.get(axis.link_field) or [])
+        links_by_axis[axis.key] = _unique([*existing, *axis_links])
+
+    axis_frontmatter = {
+        axis.link_field: links_by_axis.get(axis.key, [])
+        for axis in resolved_axes
+    }
     fm.update(
         {
-            "project_links": project_links,
-            "area_links": area_links,
+            **axis_frontmatter,
             "classification_status": decision.status,
             "classification_method": decision.method,
             "classification_confidence": round(decision.confidence, 3),
@@ -530,7 +672,13 @@ def apply_link_decision(
             "classified_at": datetime.now(timezone.utc).isoformat(),
         }
     )
-    body = replace_project_links_section(body, project_links, area_links)
+    body = replace_project_links_section(
+        body,
+        links_by_axis.get("project", []),
+        links_by_axis.get("area", []),
+        axes=resolved_axes,
+        links_by_axis=links_by_axis,
+    )
     write_note(note_path, fm, body)
     return links
 
@@ -551,19 +699,32 @@ def _unique(values: Iterable[Any]) -> list[Any]:
     return result
 
 
-def replace_project_links_section(body: str, project_links: list[str], area_links: list[str]) -> str:
-    project_items = [f"- {link}" for link in project_links] or ["- (none)"]
-    area_items = [f"- {link}" for link in area_links] or ["- (none)"]
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    return [value]
+
+
+def replace_project_links_section(
+    body: str,
+    project_links: list[str],
+    area_links: list[str],
+    *,
+    axes: Iterable[ClassificationAxis] | None = None,
+    links_by_axis: dict[str, list[str]] | None = None,
+) -> str:
+    resolved_axes = list(axes) if axes is not None else legacy_axes()
+    if links_by_axis is None:
+        links_by_axis = {"project": project_links, "area": area_links}
     section = [
         "## 프로젝트 연결",
         "",
-        "### Projects",
-        *project_items,
-        "",
-        "### Areas",
-        *area_items,
-        "",
     ]
+    for axis in resolved_axes:
+        items = [f"- {link}" for link in links_by_axis.get(axis.key, [])] or ["- (none)"]
+        section.extend([f"### {axis.label}", *items, ""])
     replacement = "\n".join(section)
     pattern = re.compile(r"## 프로젝트 연결\n[\s\S]*?(?=\n## |\Z)")
     if pattern.search(body):
@@ -577,17 +738,20 @@ def write_category_candidates(
     note_path: Path,
     decision: LinkDecision,
     *,
+    axes: Iterable[ClassificationAxis] | None = None,
     dry_run: bool = False,
 ) -> list[Path]:
+    resolved_axes = list(axes) if axes is not None else legacy_axes()
+    axis_map = _axis_by_key(resolved_axes)
     written = []
     try:
         related_link = f"[[{note_path.relative_to(vault_path).with_suffix('')}]]"
     except ValueError:
         related_link = f"[[{note_path.stem}]]"
     for proposal in decision.new_categories:
-        if proposal.kind not in ("project", "area"):
+        axis = axis_map.get(proposal.kind)
+        if axis is None:
             continue
-        target_dir = "10_Projects" if proposal.kind == "project" else "20_Areas"
         stem = safe_filename(proposal.title)
         path = candidates_dir / f"{stem}.md"
         written.append(path)
@@ -597,23 +761,48 @@ def write_category_candidates(
             fm, body = read_note(path)
             related = _unique([*(fm.get("related_notes") or []), related_link])
             fm["related_notes"] = related
+            if not fm.get(axis.candidate_field):
+                fm[axis.candidate_field] = proposal.title
+            fm[f"confidence_{axis.key}"] = round(proposal.confidence, 3)
+            fm[f"rationale_{axis.key}"] = proposal.rationale
             write_note(path, fm, body)
             continue
+        candidate_fields = {
+            configured_axis.candidate_field: (
+                proposal.title if configured_axis.key == axis.key else None
+            )
+            for configured_axis in resolved_axes
+        }
+        corrected_fields = {
+            configured_axis.corrected_field: None
+            for configured_axis in resolved_axes
+        }
+        confidence_fields = {
+            f"confidence_{configured_axis.key}": (
+                round(proposal.confidence, 3) if configured_axis.key == axis.key else None
+            )
+            for configured_axis in resolved_axes
+        }
+        rationale_fields = {
+            f"rationale_{configured_axis.key}": (
+                proposal.rationale if configured_axis.key == axis.key else None
+            )
+            for configured_axis in resolved_axes
+        }
         fm = {
             "type": "category_candidate",
             "status": "pending",
             "decision": "pending",
-            "candidate_kind": proposal.kind,
-            "proposed_title": proposal.title,
-            "target_dir": target_dir,
-            "confidence": round(proposal.confidence, 3),
+            **candidate_fields,
+            **corrected_fields,
+            **confidence_fields,
+            **rationale_fields,
+            "target_dir": axis.target_dir,
             "proposed_by": decision.method,
             "related_notes": [related_link],
             "suggested_parent": proposal.suggested_parent,
             "rationale": proposal.rationale,
             "user_feedback": None,
-            "corrected_title": None,
-            "corrected_kind": None,
             "corrected_parent": None,
             "created": datetime.now(timezone.utc).isoformat(),
         }
@@ -648,7 +837,13 @@ def read_feedback_context(classification_dir: Path, max_lines: int = 20) -> str:
     return "\n\n".join(chunks)
 
 
-def review_categories(vault_path: Path, candidates_dir: Path, review_path: Path) -> Path:
+def review_categories(
+    vault_path: Path,
+    candidates_dir: Path,
+    review_path: Path,
+    axes: Iterable[ClassificationAxis] | None = None,
+) -> Path:
+    resolved_axes = list(axes) if axes is not None else legacy_axes()
     pending = []
     if candidates_dir.is_dir():
         for path in sorted(candidates_dir.glob("*.md")):
@@ -669,10 +864,8 @@ def review_categories(vault_path: Path, candidates_dir: Path, review_path: Path)
     ]
     if pending:
         for _, fm, link in pending:
-            lines.append(
-                f"- {link} — {fm.get('candidate_kind', 'unknown')}, "
-                f"confidence {fm.get('confidence', 0)}"
-            )
+            candidates = _candidate_field_summary(fm)
+            lines.append(f"- {link} — {candidates}")
     else:
         lines.append("- (none)")
     lines.extend(
@@ -681,10 +874,12 @@ def review_categories(vault_path: Path, candidates_dir: Path, review_path: Path)
             "## Dataview",
             "",
             "```dataview",
-            "TABLE candidate_kind, confidence, proposed_by, decision",
+            "TABLE "
+            + ", ".join([axis.candidate_field for axis in resolved_axes])
+            + ", decision, proposed_by",
             f'FROM "{candidates_dir.relative_to(vault_path)}"',
             'WHERE type = "category_candidate" AND status = "pending"',
-            "SORT confidence DESC",
+            "SORT file.name ASC",
             "```",
             "",
         ]
@@ -694,14 +889,25 @@ def review_categories(vault_path: Path, candidates_dir: Path, review_path: Path)
     return review_path
 
 
+def _candidate_field_summary(frontmatter: dict[str, Any]) -> str:
+    parts = []
+    for key, value in sorted(frontmatter.items()):
+        if key.startswith("candidate_") and value:
+            axis = key.removeprefix("candidate_")
+            parts.append(f"{axis}: {value}")
+    return ", ".join(parts) if parts else "no candidate axis"
+
+
 def apply_feedback(
     vault_path: Path,
     candidates_dir: Path,
     classification_dir: Path,
     catalog: DomainCatalog,
     *,
+    axes: Iterable[ClassificationAxis] | None = None,
     dry_run: bool = False,
 ) -> list[str]:
+    resolved_axes = list(axes) if axes is not None else legacy_axes()
     actions: list[str] = []
     if not candidates_dir.is_dir():
         return actions
@@ -715,15 +921,23 @@ def apply_feedback(
         decision = str(fm.get("decision") or "pending").lower()
         if decision not in ("approve", "reject", "correct"):
             continue
-        action = _apply_single_feedback(vault_path, path, fm, body, catalog, dry_run=dry_run)
+        action = _apply_single_feedback(
+            vault_path,
+            path,
+            fm,
+            body,
+            catalog,
+            axes=resolved_axes,
+            dry_run=dry_run,
+        )
         actions.append(action)
         if not dry_run:
             event = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "candidate": str(path.relative_to(vault_path)),
                 "decision": decision,
-                "proposed_title": fm.get("proposed_title"),
-                "corrected_title": fm.get("corrected_title"),
+                "candidate_values": _candidate_values(fm, resolved_axes),
+                "corrected_values": _corrected_values(fm, resolved_axes),
                 "user_feedback": fm.get("user_feedback"),
             }
             with feedback_log.open("a", encoding="utf-8") as f:
@@ -738,12 +952,10 @@ def _apply_single_feedback(
     body: str,
     catalog: DomainCatalog,
     *,
+    axes: Iterable[ClassificationAxis],
     dry_run: bool,
 ) -> str:
     decision = str(fm.get("decision") or "").lower()
-    kind = str(fm.get("corrected_kind") or fm.get("candidate_kind") or "project")
-    title = str(fm.get("corrected_title") or fm.get("proposed_title") or candidate_path.stem)
-    target_dir = "10_Projects" if kind == "project" else "20_Areas"
     related_notes = fm.get("related_notes") or []
     if isinstance(related_notes, str):
         related_notes = [related_notes]
@@ -755,48 +967,109 @@ def _apply_single_feedback(
             write_note(candidate_path, fm, body)
         return f"rejected {candidate_path.name}"
 
-    domain = catalog.find(title, kind)
-    domain_path = domain.path if domain else vault_path / target_dir / f"{safe_filename(title)}.md"
-    domain_link = domain.wikilink if domain else f"[[{domain_path.relative_to(vault_path).with_suffix('')}]]"
+    applied_links: list[str] = []
+    axis_actions: list[str] = []
 
     if not dry_run:
-        if not domain_path.exists():
-            domain_path.parent.mkdir(parents=True, exist_ok=True)
-            domain_fm = {
-                "type": kind,
-                "title": title,
-                "status": "active",
-                "created": datetime.now(timezone.utc).isoformat(),
-                "created_from_candidate": f"[[{candidate_path.relative_to(vault_path).with_suffix('')}]]",
-            }
-            domain_body = f"# {title}\n\n## Notes\n\n"
-            write_note(domain_path, domain_fm, domain_body)
-        _link_related_notes(vault_path, related_notes, domain_link, kind)
+        for axis in axes:
+            title = _candidate_title_for_axis(fm, axis, decision)
+            if not title:
+                continue
+            domain = catalog.find(title, axis.key)
+            domain_path = (
+                domain.path
+                if domain
+                else vault_path / axis.target_dir / f"{safe_filename(title)}.md"
+            )
+            domain_link = (
+                domain.wikilink
+                if domain
+                else f"[[{domain_path.relative_to(vault_path).with_suffix('')}]]"
+            )
+            if not domain_path.exists():
+                domain_path.parent.mkdir(parents=True, exist_ok=True)
+                domain_fm = {
+                    "type": axis.key,
+                    "title": title,
+                    "status": "active",
+                    "created": datetime.now(timezone.utc).isoformat(),
+                    "created_from_candidate": f"[[{candidate_path.relative_to(vault_path).with_suffix('')}]]",
+                }
+                domain_body = f"# {title}\n\n## Notes\n\n"
+                write_note(domain_path, domain_fm, domain_body)
+            _link_related_notes(vault_path, related_notes, domain_link, axis, axes)
+            applied_links.append(domain_link)
+            axis_actions.append(f"{axis.key}: {domain_link}")
         fm["status"] = "approved" if decision == "approve" else "corrected"
         fm["applied_at"] = datetime.now(timezone.utc).isoformat()
-        fm["applied_link"] = domain_link
+        fm["applied_links"] = applied_links
         write_note(candidate_path, fm, body)
-    return f"{decision} {candidate_path.name} -> {domain_link}"
+    else:
+        for axis in axes:
+            title = _candidate_title_for_axis(fm, axis, decision)
+            if title:
+                axis_actions.append(f"{axis.key}: {title}")
+    return f"{decision} {candidate_path.name} -> {', '.join(axis_actions) if axis_actions else '(no axis values)'}"
+
+
+def _candidate_title_for_axis(
+    frontmatter: dict[str, Any],
+    axis: ClassificationAxis,
+    decision: str,
+) -> str:
+    if decision == "correct":
+        return str(frontmatter.get(axis.corrected_field) or "").strip()
+    return str(frontmatter.get(axis.candidate_field) or "").strip()
+
+
+def _candidate_values(
+    frontmatter: dict[str, Any],
+    axes: Iterable[ClassificationAxis],
+) -> dict[str, Any]:
+    return {
+        axis.key: frontmatter.get(axis.candidate_field)
+        for axis in axes
+        if frontmatter.get(axis.candidate_field)
+    }
+
+
+def _corrected_values(
+    frontmatter: dict[str, Any],
+    axes: Iterable[ClassificationAxis],
+) -> dict[str, Any]:
+    return {
+        axis.key: frontmatter.get(axis.corrected_field)
+        for axis in axes
+        if frontmatter.get(axis.corrected_field)
+    }
 
 
 def _link_related_notes(
     vault_path: Path,
     related_notes: list[str],
     domain_link: str,
-    kind: str,
+    axis: ClassificationAxis,
+    axes: Iterable[ClassificationAxis],
 ) -> None:
+    resolved_axes = list(axes)
     for related in related_notes:
         path = _resolve_wikilink(vault_path, str(related))
         if not path or not path.exists():
             continue
         fm, body = read_note(path)
-        key = "project_links" if kind == "project" else "area_links"
-        fm[key] = _unique([*(fm.get(key) or []), domain_link])
+        key = axis.link_field
+        fm[key] = _unique([*_as_list(fm.get(key)), domain_link])
         fm["classification_status"] = "linked"
+        links_by_axis = {
+            configured_axis.key: _as_list(fm.get(configured_axis.link_field))
+            for configured_axis in resolved_axes
+        }
         body = replace_project_links_section(
             body,
             fm.get("project_links") or [],
             fm.get("area_links") or [],
+            axes=resolved_axes,
+            links_by_axis=links_by_axis,
         )
         write_note(path, fm, body)
 
@@ -824,6 +1097,12 @@ def review_policy(
     prompt = f"""\
 Review this secondbrain classification policy.
 
+Classification axes are policy. You may recommend changes to thresholds and
+also recommend adding, removing, renaming, splitting, or merging axes when the
+feedback history suggests the current axes do not match the user's mental model.
+Keep each axis independent and include candidate/corrected/link field names for
+any suggested new axis.
+
 Current policy:
 {json.dumps(current_policy, ensure_ascii=False, indent=2)}
 
@@ -833,7 +1112,10 @@ Recent classification and feedback history:
 Return JSON only:
 {{
   "summary": "short policy review",
-  "suggested_policy": {{}},
+  "suggested_policy": {{
+    "thresholds": {{}},
+    "axes": []
+  }},
   "rationale": "why this change helps"
 }}
 """
