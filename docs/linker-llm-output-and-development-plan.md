@@ -1,0 +1,1153 @@
+---
+title: Linker LLM Output and Development Plan
+type: design-plan
+status: draft
+tags:
+  - secondbrain-agent
+  - linker
+  - classification
+  - prompt-design
+---
+
+# Linker LLM Output and Development Plan
+
+이 문서는 Obsidian note `Additional Classification Requirements for Secondbrain Linker`와 `Secondbrain Linker Design Specification`을 바탕으로, note-to-note linker 개발 전에 remote LLM과 Claude LLM이 각각 출력해야 할 항목, 실제 linker 개발 계획, 그리고 생성된 link를 어떻게 시각화할지 정리한다.
+
+## 1. 목표
+
+현재 secondbrain-agent의 분류기는 note를 `Project` / `Area`에 연결한다. Linker는 이 결과를 기반으로 note 간 의미 연결을 만든다.
+
+Linker가 판단해야 하는 질문:
+
+- 이 note는 어떤 다른 note와 의미적으로 연결되는가?
+- 연결 relation은 무엇인가?
+- Obsidian wikilink로 본문에 반영할 만큼 강한가?
+- 아니면 graph metadata 또는 candidate link로만 보관해야 하는가?
+
+따라서 LLM 책임은 두 단계로 분리한다.
+
+- Remote LLM: 원문을 linker-friendly note representation으로 압축한다.
+- Claude LLM: note의 지식 체계상 역할과 linking strategy를 판단한다.
+
+Metadata 저장의 canonical format은 Obsidian YAML properties다. JSON은 필요할 경우 LLM 응답을 안정적으로 파싱하기 위한 내부 transport format일 뿐이며, 최종 note에는 secondbrain-agent가 검증한 값만 Obsidian frontmatter로 기록한다.
+
+## 2. Stage 1: Remote LLM 출력 항목
+
+Remote LLM은 정교한 category governance를 맡지 않는다. 원문 raw chat 또는 summary 대상 conversation을 읽고, linker와 classifier가 재사용할 수 있는 compact factual representation을 만든다.
+
+출력 위치는 summary note frontmatter를 기본으로 하되, 긴 항목은 본문 section으로 내려보낼 수 있다. 초기 구현은 frontmatter 중심으로 시작한다.
+
+### Required Remote LLM Fields
+
+```yaml
+linker_summary: "1~3 sentence compact summary for candidate retrieval."
+
+key_claims:
+  - "Core claim stated as a reusable sentence."
+
+decisions:
+  - "Important decision made or confirmed in this note."
+
+action_items:
+  - "Concrete action item mentioned in this note."
+
+concepts:
+  - secondbrain-agent
+  - remote-llm
+  - knowledge-graph
+
+system_components:
+  - component: secondbrain-agent
+    role: local-tool
+  - component: obsidian
+    role: knowledge-store
+
+temporal_context:
+  stage: design
+  follows_up:
+    - "previous decision or topic"
+  decision_timing: current
+
+long_term_knowledge_candidates:
+  - "Reusable knowledge candidate with enough detail to stand alone."
+
+has_decision: true
+decision_count: 1
+has_action_items: true
+actionable: true
+```
+
+### Remote LLM Field Meaning
+
+- `linker_summary`: candidate retrieval용 짧은 semantic summary.
+- `key_claims`: supports, contrasts, extends 판단을 위한 claim 단위 표현.
+- `decisions`: updates_decision, replaces, follows_up relation의 anchor.
+- `action_items`: action_dependency 또는 project follow-up 후보.
+- `concepts`: tag projection, retrieval, alias matching에 사용.
+- `system_components`: architecture relation 판단에 사용.
+- `temporal_context`: decision chain과 follow-up relation에 사용.
+- `long_term_knowledge_candidates`: permanent note 또는 abstraction edge 후보.
+- boolean/count fields: linker가 빠르게 후보 검색 전략을 조정하는 데 사용.
+
+### Remote LLM Prompt 수정 방향
+
+현재 `src/secondbrain_agent/summarizer.py`의 summary prompt는 Markdown 본문만 요구한다. Linker 개발을 위해 prompt는 Obsidian property에 들어갈 field 값을 명확히 요구하도록 확장한다.
+
+권장 prompt 구조:
+
+```text
+You are preparing an AI chat summary for an Obsidian-based Second Brain.
+
+Return:
+1. Markdown summary using the required Korean headings.
+2. Linker metadata fields that will be written into Obsidian YAML properties by secondbrain-agent.
+
+Rules for linker metadata:
+- linker_summary must be 1-3 sentences.
+- key_claims, decisions, action_items, and long_term_knowledge_candidates must be self-contained.
+- concepts must be English lowercase ASCII Obsidian-safe values.
+- system_components must use {component, role}.
+- If no item exists, return an empty list, not null.
+- Boolean fields must be true or false.
+- Do not generate full YAML frontmatter.
+- Do not modify existing Obsidian properties.
+```
+
+초기 구현은 backward compatibility를 위해 다음 중 하나를 선택할 수 있다.
+
+- Option A: 기존 Markdown summary를 유지하고, 뒤에 machine-readable metadata block을 받는다.
+- Option B: provider 응답을 내부 JSON transport로 받고, secondbrain-agent가 `markdown_summary`와 metadata fields를 분리한다.
+
+권장안은 Option A다. 최종 note 형식이 Obsidian 중심이라는 점이 명확하고, 기존 summary body 처리 흐름을 덜 흔든다. 다만 parser 안정성이 부족하면 Option B를 내부 transport로 사용할 수 있다. 어느 경우든 최종 저장은 Obsidian YAML properties로 통일한다.
+
+## 3. Stage 2: Claude LLM 출력 항목
+
+Claude는 기존 Project/Area 분류를 유지하면서, Linker가 후보 검색과 relation 판단을 어떻게 수행할지 결정하는 strategy metadata를 추가한다.
+
+Claude는 note-to-note semantic link를 직접 만들지 않는다. Linker가 사용할 policy와 prior만 만든다.
+
+### Required Claude Fields
+
+기존 분류 출력:
+
+```yaml
+matches:
+  - kind: project
+    title: secondbrain
+    confidence: 0.91
+    rationale: "Existing project fits the note."
+
+new_categories:
+  - kind: area
+    title: Agentic Memory
+    confidence: 0.78
+    rationale: "No existing area fully covers this direction."
+    suggested_parent: ""
+
+rationale: "Overall classification rationale."
+```
+
+추가 linker strategy 출력:
+
+```yaml
+linker_strategy:
+  abstraction_level: architecture
+  knowledge_role: architecture_node
+  salience: high
+  salience_reasons:
+    - "Defines the role separation between Hermes, secondbrain-agent, Obsidian, and remote LLM."
+
+  narrative_axis:
+    - secondbrain-system
+    - agentic-memory
+
+  linker_mode: architecture_linking
+
+  relation_priors:
+    - part_of
+    - depends_on
+    - implements
+    - supports
+    - updates_decision
+
+  candidate_retrieval_policy:
+    use_project_overlap: true
+    use_area_overlap: true
+    use_tag_overlap: true
+    use_embedding_similarity: true
+    use_graph_neighbors: true
+    use_recency: true
+    max_candidates: 25
+
+  semantic_density: high
+  max_auto_links: 5
+  max_candidate_links: 10
+
+  distinguishing_features:
+    - "This note concerns system architecture, not a single implementation command."
+
+  concept_abstraction_candidates:
+    - "Hermes as operator and secondbrain-agent as deterministic tool"
+```
+
+### Claude Enum 초안
+
+`abstraction_level`:
+
+- `raw_episode`
+- `summary`
+- `implementation_detail`
+- `technical_decision`
+- `architecture`
+- `principle`
+- `strategy`
+- `research_idea`
+- `permanent_concept`
+
+`knowledge_role`:
+
+- `source_evidence`
+- `working_summary`
+- `decision_record`
+- `architecture_node`
+- `implementation_note`
+- `concept_note`
+- `synthesis_note`
+- `review_note`
+- `candidate_permanent`
+
+`salience`:
+
+- `low`
+- `medium`
+- `high`
+- `critical`
+
+`linker_mode`:
+
+- `minimal`
+- `same_project_only`
+- `semantic_similarity`
+- `architecture_linking`
+- `decision_chain`
+- `research_synthesis`
+- `privacy_sensitive`
+- `manual_review`
+
+`semantic_density`:
+
+- `low`
+- `medium`
+- `high`
+- `hub`
+
+초기 `relation_priors`:
+
+- `supports`
+- `extends`
+- `contrasts`
+- `implements`
+- `depends_on`
+- `part_of`
+- `updates_decision`
+- `replaces`
+- `follows_up`
+- `example_of`
+- `abstracted_into`
+- `supports_concept`
+- `source_for`
+- `duplicates`
+
+### Claude Prompt 수정 방향
+
+현재 `src/secondbrain_agent/domain_linking.py`의 `_classification_prompt()`는 `matches`, `new_categories`, `rationale`만 요구한다. 여기에 `linker_strategy` object를 추가한다.
+
+수정할 핵심 지시:
+
+```text
+In addition to Project/Area classification, produce linker_strategy.
+
+Do NOT create note-to-note links.
+Do NOT inspect or infer links to specific vault notes.
+Only decide the current note's linking strategy and relation priors.
+
+linker_strategy must be present even when classification confidence is low.
+If uncertain, choose conservative enum values and explain uncertainty in salience_reasons or distinguishing_features.
+
+Do not generate full YAML frontmatter.
+Return only the classification values and linker_strategy values.
+secondbrain-agent will validate and write them into Obsidian properties.
+```
+
+Internal response shape:
+
+```json
+{
+  "matches": [
+    {"kind": "axis key", "title": "existing title", "confidence": 0.0, "rationale": "..."}
+  ],
+  "new_categories": [
+    {"kind": "axis key", "title": "new title", "confidence": 0.0, "rationale": "...", "suggested_parent": ""}
+  ],
+  "linker_strategy": {
+    "abstraction_level": "architecture",
+    "knowledge_role": "architecture_node",
+    "salience": "high",
+    "salience_reasons": ["..."],
+    "narrative_axis": ["secondbrain-system"],
+    "linker_mode": "architecture_linking",
+    "relation_priors": ["depends_on", "implements"],
+    "candidate_retrieval_policy": {
+      "use_project_overlap": true,
+      "use_area_overlap": true,
+      "use_tag_overlap": true,
+      "use_embedding_similarity": true,
+      "use_graph_neighbors": true,
+      "use_recency": true,
+      "max_candidates": 25
+    },
+    "semantic_density": "high",
+    "max_auto_links": 5,
+    "max_candidate_links": 10,
+    "distinguishing_features": ["..."],
+    "concept_abstraction_candidates": ["..."]
+  },
+  "rationale": "short explanation"
+}
+```
+
+## 4. Note 저장 방식
+
+Obsidian YAML frontmatter를 공식 metadata 저장소로 사용한다. LLM은 note 파일이나 frontmatter 전체를 직접 작성하지 않는다. secondbrain-agent가 LLM 응답을 읽고, 허용된 field만 검증한 뒤 기존 note properties에 merge한다.
+
+이 구조를 쓰는 이유:
+
+- Obsidian properties와 Dataview에서 바로 사용할 수 있다.
+- YAML frontmatter 손상 위험을 agent validation 단계에서 줄일 수 있다.
+- 기존 `source`, `tags`, `project_links`, `area_links` 같은 필드를 LLM이 실수로 덮어쓰지 않는다.
+- 향후 linker, review dashboard, graph export가 같은 property schema를 재사용할 수 있다.
+
+### Summary Note Frontmatter
+
+Remote LLM metadata는 summary 생성 시 바로 frontmatter에 저장한다.
+
+```yaml
+linker_summary:
+key_claims:
+decisions:
+action_items:
+concepts:
+system_components:
+temporal_context:
+long_term_knowledge_candidates:
+has_decision:
+decision_count:
+has_action_items:
+actionable:
+```
+
+`concepts`는 tag와 다르다. tag는 검색용 보조 분류이고, concepts는 linker retrieval과 semantic comparison을 위한 normalized concept set이다.
+
+### Classification Frontmatter
+
+Claude strategy metadata는 `classify-notes` 실행 시 note frontmatter에 저장한다.
+
+```yaml
+abstraction_level:
+knowledge_role:
+salience:
+salience_reasons:
+narrative_axis:
+linker_mode:
+relation_priors:
+candidate_retrieval_policy:
+semantic_density:
+max_auto_links:
+max_candidate_links:
+distinguishing_features:
+concept_abstraction_candidates:
+```
+
+중첩 object인 `candidate_retrieval_policy`는 YAML map으로 저장한다.
+
+## 5. secondbrain-agent 개발 계획
+
+### Phase 1. Schema 추가
+
+- `summarizer.py`에 `LinkerMetadata` dataclass 추가.
+- `domain_linking.py`에 `LinkerStrategy` dataclass 추가.
+- enum validation helper 추가.
+- 모든 새 필드는 optional/backward-compatible로 처리.
+- malformed 또는 누락된 필드는 안전한 default로 fallback.
+
+### Phase 2. Remote LLM summary prompt 수정
+
+- summary prompt가 Obsidian property에 들어갈 linker field 값을 명확히 출력하도록 변경한다.
+- 기본 구현은 기존 Markdown summary + metadata block parser로 시작한다.
+- parser 안정성이 부족하면 내부 transport만 JSON으로 전환한다.
+- 기존 `summarize_conversation()` 호출부가 계속 문자열 summary를 받을 수 있도록 wrapper를 둔다.
+- 새 함수 예:
+  - `summarize_conversation_with_metadata()`
+  - `parse_summary_response()`
+  - `default_linker_metadata()`
+
+### Phase 3. Summary note writer 수정
+
+- `render_summary_note()`가 optional `linker_metadata`를 받도록 확장한다.
+- `write_summary_note()`가 metadata를 frontmatter에 저장한다.
+- 기존 테스트가 깨지지 않도록 metadata가 없으면 필드를 생략하거나 empty default를 저장한다.
+
+권장: 초기에는 필드를 항상 저장한다. linker 입력 안정성이 높아진다.
+
+### Phase 4. Claude classification prompt 수정
+
+- `_classification_prompt()`에 `linker_strategy` schema를 추가한다.
+- Project/Area axis coverage contract는 그대로 유지한다.
+- `parse_link_decision()`이 `linker_strategy`를 읽어 `LinkDecision`에 보관한다.
+- invalid enum은 conservative default로 normalize한다.
+
+### Phase 5. Classification apply 수정
+
+- `apply_link_decision()`이 `decision.linker_strategy`를 frontmatter에 기록한다.
+- 기존 `project_links`, `area_links`, scalar `project`, scalar `area` 업데이트는 변경하지 않는다.
+- dry-run terminal output에 linker strategy 요약을 추가한다.
+
+예:
+
+```text
+[분류결과]
+노트: Example Summary.md
+project: secondbrain (0.91)
+area: Knowledge Management (0.88)
+linker_mode: architecture_linking
+semantic_density: high
+relation_priors: depends_on, implements, supports
+rationale: ...
+```
+
+### Phase 6. Config 확장
+
+`config.yaml`의 `classification` 아래에 linker metadata policy를 추가한다.
+
+```yaml
+classification:
+  linker_metadata:
+    enabled: true
+    write_remote_metadata: true
+    write_claude_strategy: true
+    default_max_auto_links: 3
+    default_max_candidate_links: 10
+    allowed_relation_priors:
+      - supports
+      - extends
+      - contrasts
+      - implements
+      - depends_on
+      - part_of
+      - updates_decision
+      - replaces
+      - follows_up
+      - example_of
+      - abstracted_into
+      - supports_concept
+      - source_for
+      - duplicates
+```
+
+이 설정은 나중에 실제 `link-notes` command가 같은 relation taxonomy를 재사용하게 만든다.
+
+### Phase 7. 테스트
+
+추가할 테스트:
+
+- Remote LLM prompt가 Obsidian property로 저장할 linker fields를 요구한다.
+- Markdown summary + metadata block을 정상 parsing한다.
+- malformed metadata block은 기존 Markdown summary와 default metadata로 처리된다.
+- summary note frontmatter에 linker fields가 저장된다.
+- Claude prompt가 `linker_strategy`를 요구한다.
+- `parse_link_decision()`이 linker strategy를 파싱한다.
+- invalid enum은 default로 normalize된다.
+- missing `linker_strategy`는 기존 classification flow를 깨지 않는다.
+- `apply_link_decision()`이 strategy fields를 note frontmatter에 기록한다.
+
+## 6. Linker 개발 계획
+
+Linker는 classification 결과를 재사용하지만 classification link를 다시 만들지 않는다. `project_links`와 `area_links`는 `classify-notes`가 담당하고, linker는 note-to-note semantic edge만 만든다.
+
+주요 대상 note:
+
+- `30_Resources/AI_Chat_Summaries`
+- `30_Resources/Syntheses`
+- `40_Permanent/Candidates`
+- `10_Projects`
+- `20_Areas`
+- `00_Inbox/Category_Candidates`
+
+기본 제외 대상:
+
+- `00_Inbox/AI_Chats/Raw`
+- attachment
+- `_Agent` 내부 log/review/report
+- `sensitivity: high` note
+- archived note
+
+### 6.1 Command
+
+예상 command:
+
+```bash
+secondbrain-agent link-notes --limit 20 --dry-run
+secondbrain-agent link-notes --note "30_Resources/AI_Chat_Summaries/Example.md" --dry-run
+secondbrain-agent link-notes --limit 20 --write-obsidian
+secondbrain-agent link-notes --limit 20 --json-report
+secondbrain-agent review-links
+secondbrain-agent apply-link-feedback
+```
+
+옵션 의미:
+
+- `--dry-run`: 후보 검색과 LLM 판단만 보여주고 파일을 쓰지 않는다.
+- `--note`: 특정 note 하나만 link 대상으로 처리한다.
+- `--limit`: 처리할 source note 수를 제한한다.
+- `--json-report`: 사람이 보는 terminal 출력 외에 machine-readable report를 출력한다.
+- `--write-obsidian`: high-confidence link를 Obsidian note에 실제 wikilink로 반영한다.
+- `--include-sensitive`: 기본 제외된 sensitive note를 명시적으로 포함한다.
+
+### 6.2 Pipeline
+
+```text
+1. Scan eligible notes
+2. Exclude raw/sensitive/agent/internal notes
+3. Build NoteRepresentation from each source note
+4. Retrieve candidate notes using metadata/tag/graph/recency/embedding hook
+5. Merge and rank candidates
+6. Send compressed source + candidates to Linker LLM
+7. Validate LLM output
+8. Apply threshold policy
+9. Append every accepted/candidate/graph-only edge to graph store
+10. Update `knowledge_graph.json` snapshot for the external visualization tool
+11. Optionally project strong links back to Obsidian properties/body
+12. Create link candidate notes for ambiguous links
+13. Write run report
+```
+
+### 6.3 NoteRepresentation
+
+Linker가 LLM에 전달할 입력은 원문 전체가 아니라 compressed representation이다.
+
+- summary note content
+- `linker_summary`
+- `key_claims`
+- `decisions`
+- `concepts`
+- `system_components`
+- `long_term_knowledge_candidates`
+- Project/Area links
+- `abstraction_level`
+- `knowledge_role`
+- `salience`
+- `narrative_axis`
+- `linker_mode`
+- `relation_priors`
+- `candidate_retrieval_policy`
+- `semantic_density`
+- `classification_confidence`
+- `classification_rationale`
+- `permanent_candidate`
+- `sensitivity`
+- important body sections:
+  - `## 핵심 요약`
+  - `## 중요한 인사이트`
+  - `## 장기 지식 후보`
+  - `## Permanent Note 후보`
+  - `## 관련 노트`
+
+초기 data model:
+
+```python
+@dataclass
+class NoteRepresentation:
+    path: str
+    title: str
+    note_type: str
+    summary: str
+    insights: list[str]
+    long_term_knowledge_candidates: list[str]
+    permanent_note_candidates: list[str]
+    metadata: dict
+```
+
+### 6.4 CandidateRetriever
+
+모든 vault note를 LLM에 보내지 않는다. 먼저 deterministic retriever가 10~30개 후보만 만든다.
+
+MVP retriever:
+
+- metadata overlap: same project, same area, same type, same classification axis
+- tag overlap: weak signal, candidate retrieval에만 사용
+- graph neighbor: existing `project_links`, `area_links`, `semantic_links`의 1-hop/2-hop neighbor
+- recency: 최근 7일 high priority, 최근 30일 medium priority
+- embedding hook: interface만 만들고 초기 구현에서는 optional
+
+초기 class 구조:
+
+```python
+class CandidateRetriever:
+    def retrieve_by_metadata(...)
+    def retrieve_by_tags(...)
+    def retrieve_by_graph_neighbors(...)
+    def retrieve_by_recency(...)
+    def retrieve_by_embeddings(...)
+```
+
+초기 score:
+
+```text
+candidate_score =
+  0.35 * metadata_overlap
++ 0.25 * tag_overlap
++ 0.20 * graph_spreading_activation
++ 0.10 * temporal_proximity
++ 0.10 * salience_overlap
+```
+
+embedding을 도입하면 다음 항목을 추가한다.
+
+```text
+0.25 * embedding_similarity
+```
+
+### 6.5 Linker LLM Input
+
+Linker LLM에는 source note와 후보 note의 compressed representation만 전달한다.
+
+```json
+{
+  "source_note": {
+    "path": "30_Resources/AI_Chat_Summaries/New Note.md",
+    "title": "New Note",
+    "type": "ai-chat-summary",
+    "summary": "...",
+    "insights": ["..."],
+    "metadata": {
+      "project": "secondbrain",
+      "area": "Knowledge Management",
+      "tags": ["secondbrain-agent"],
+      "linker_mode": "architecture_linking",
+      "relation_priors": ["depends_on", "implements"],
+      "semantic_density": "high"
+    }
+  },
+  "candidate_notes": [
+    {
+      "path": "30_Resources/AI_Chat_Summaries/Related Note.md",
+      "title": "Related Note",
+      "summary": "...",
+      "retrieval_signals": {
+        "metadata_overlap": 0.8,
+        "tag_overlap": 0.5,
+        "graph_distance": 1,
+        "recency_score": 0.6,
+        "salience_score": 0.9
+      }
+    }
+  ],
+  "allowed_relations": ["supports", "extends", "depends_on"]
+}
+```
+
+### 6.6 Relation Taxonomy
+
+허용 relation은 통제된 집합으로 제한한다.
+
+```text
+supports
+extends
+contrasts
+implements
+depends_on
+duplicates
+summarizes
+example_of
+source_for
+context_for
+part_of
+enables
+updates_decision
+replaces
+follows_up
+abstracted_into
+supports_concept
+analogy
+weak_semantic_similarity
+```
+
+relation 판단 기준:
+
+- `supports`: target이 source의 주장이나 설계를 뒷받침
+- `extends`: source가 target의 내용을 확장
+- `contrasts`: 접근법이나 관점이 다름
+- `implements`: 추상 설계를 실제 구현으로 옮김
+- `depends_on`: source 이해나 구현이 target에 의존
+- `duplicates`: 거의 같은 내용
+- `summarizes`: source가 target을 요약
+- `example_of`: 구체 사례
+- `source_for`: audit/source 관계
+- `context_for`: 더 큰 맥락 제공
+- `part_of`: 더 큰 시스템의 일부
+- `enables`: target이 source 기능을 가능하게 함
+- `updates_decision`: 이전 결정을 수정
+- `replaces`: 이전 결정을 대체
+- `follows_up`: 후속 논의
+- `abstracted_into`: episode가 semantic concept으로 추상화됨
+- `supports_concept`: concept note를 뒷받침
+- `analogy`: 다른 domain이지만 구조가 유사
+- `weak_semantic_similarity`: 약한 의미 유사성
+
+### 6.7 Linker LLM Output
+
+Linker LLM은 strict JSON을 반환한다. 이 JSON은 최종 저장 형식이 아니라 validation용 internal transport다.
+
+```json
+{
+  "links": [
+    {
+      "target": "[[30_Resources/AI_Chat_Summaries/Related Note]]",
+      "target_path": "30_Resources/AI_Chat_Summaries/Related Note.md",
+      "relation": "supports",
+      "confidence": 0.84,
+      "rationale": "Both notes describe remote LLM tunnel operation.",
+      "evidence": [
+        "Both discuss SSH tunnel endpoint http://127.0.0.1:11435/v1."
+      ],
+      "write_to_obsidian": true,
+      "graph_only": false
+    }
+  ],
+  "rejected_candidates": [
+    {
+      "target": "[[Some Candidate]]",
+      "reason": "Same tag overlap exists but semantic relation is too weak."
+    }
+  ]
+}
+```
+
+Validation rules:
+
+- `target_path` must exist inside the configured vault.
+- `relation` must be in allowed relation taxonomy.
+- `confidence` must be `0.0 <= confidence <= 1.0`.
+- `rationale` must be non-empty.
+- `write_to_obsidian` and `graph_only` must be boolean.
+- raw chat notes cannot be semantic targets by default.
+
+### 6.8 Threshold Policy
+
+```text
+confidence >= 0.82
+→ auto link
+
+0.60 <= confidence < 0.82
+→ create link candidate
+
+confidence < 0.60
+→ reject or graph-only weak edge
+```
+
+`weak_semantic_similarity`와 `analogy`는 graph-only 기본값을 더 보수적으로 둔다. Primary visualization은 별도 graph tool이 담당하므로, Obsidian wikilink 반영은 사용자가 note 안에서 직접 보고 싶은 strong edge에 한정한다.
+
+### 6.9 Storage
+
+Primary storage는 machine graph store다.
+
+```text
+_Agent/Graph/semantic_edges.jsonl
+_Agent/Graph/knowledge_graph.json
+```
+
+`semantic_edges.jsonl`은 append-only event log다. 모든 accepted, candidate, graph-only edge를 기록한다.
+
+`knowledge_graph.json`은 별도 graph visualization tool이 읽는 최신 snapshot이다.
+
+Strong link는 config가 허용할 때만 source note frontmatter에 projection한다.
+
+```yaml
+semantic_links:
+  - target: "[[30_Resources/AI_Chat_Summaries/Related Note]]"
+    relation: supports
+    confidence: 0.84
+    rationale: "Both notes define remote LLM operation through SSH tunnel."
+    status: linked
+    generated_by: linker
+    linked_at: "2026-06-21T00:00:00+09:00"
+```
+
+Strong link는 config가 허용할 때만 본문 `## 관련 노트`에도 projection한다.
+
+```markdown
+## 관련 노트
+
+- [[Related Note]] - supports - remote LLM tunnel 운영 절차가 연결됨
+```
+
+`semantic_edges.jsonl` 예:
+
+```json
+{
+  "source": "30_Resources/AI_Chat_Summaries/New Note.md",
+  "target": "30_Resources/AI_Chat_Summaries/Related Note.md",
+  "relation": "analogy",
+  "confidence": 0.72,
+  "rationale": "Both convert raw operational traces into structured long-term knowledge.",
+  "write_to_obsidian": false,
+  "status": "candidate",
+  "created_at": "2026-06-21T00:00:00+09:00"
+}
+```
+
+Medium-confidence candidate는 별도 note로 만든다.
+
+```text
+00_Inbox/Link_Candidates/
+```
+
+Candidate note frontmatter:
+
+```yaml
+type: link_candidate
+status: pending
+decision: pending
+source_note: "[[New Note]]"
+target_note: "[[Candidate Note]]"
+relation: analogy
+confidence: 0.74
+rationale: "..."
+```
+
+지원 decision:
+
+```text
+approve
+reject
+correct
+```
+
+### 6.10 Idempotency and Safety
+
+- 같은 `(source, target, relation)` edge를 중복 생성하지 않는다.
+- body `## 관련 노트` section에 같은 wikilink를 중복 추가하지 않는다.
+- 사용자가 직접 수정한 link를 기본값으로 덮어쓰지 않는다.
+- `auto_update_existing_links`가 true일 때만 기존 confidence/rationale을 갱신한다.
+- raw chat note는 semantic source/target에서 기본 제외한다.
+- `sensitivity: high` note는 `--include-sensitive` 없이는 제외한다.
+- final permanent note는 config에서 허용한 경우에만 수정한다.
+- 모든 write는 configured Obsidian vault 내부에서만 수행한다.
+
+## 7. Link Visualization Plan
+
+Graph 시각화는 Obsidian Graph View에 종속하지 않는다. 별도 graph visualization tool을 제작할 계획이므로, linker의 primary output은 해당 tool이 읽기 쉬운 machine graph API여야 한다.
+
+```text
+_Agent/Graph/semantic_edges.jsonl / knowledge_graph.json
+= external graph visualization tool이 사용하는 primary graph
+
+Obsidian wikilink / Dataview
+= optional projection and review surface
+```
+
+### 7.1 External Graph Tool First
+
+별도 graph tool은 `knowledge_graph.json`을 primary input으로 사용한다.
+
+필수 요구:
+
+- relation type별 edge color/style을 지원한다.
+- confidence별 edge opacity/width/style을 지원한다.
+- Project/Area/Type/Salience/Narrative axis 필터를 지원한다.
+- raw/audit/source link를 기본 숨김 처리한다.
+- candidate edge와 linked edge를 구분해서 보여준다.
+- source note를 열 수 있도록 Obsidian path 또는 local file path를 node metadata에 포함한다.
+- graph-only weak edge도 tool 안에서는 탐색 가능해야 한다.
+
+`knowledge_graph.json`은 시각화 tool의 안정적인 input contract로 둔다.
+
+초안:
+
+```json
+{
+  "schema_version": "2026-06-21-v1",
+  "generated_at": "2026-06-21T00:00:00+09:00",
+  "nodes": [
+    {
+      "id": "30_Resources/AI_Chat_Summaries/New Note.md",
+      "title": "New Note",
+      "type": "ai-chat-summary",
+      "path": "30_Resources/AI_Chat_Summaries/New Note.md",
+      "project": "secondbrain",
+      "area": "Knowledge Management",
+      "tags": ["secondbrain-agent"],
+      "salience": "high",
+      "semantic_density": "high",
+      "narrative_axis": ["secondbrain-system"],
+      "obsidian_uri": "obsidian://open?...",
+      "is_raw": false,
+      "is_sensitive": false
+    }
+  ],
+  "edges": [
+    {
+      "id": "source|supports|target",
+      "source": "30_Resources/AI_Chat_Summaries/New Note.md",
+      "target": "30_Resources/AI_Chat_Summaries/Related Note.md",
+      "relation": "supports",
+      "confidence": 0.84,
+      "status": "linked",
+      "write_to_obsidian": true,
+      "graph_only": false,
+      "rationale": "Both notes describe remote LLM tunnel operation."
+    }
+  ]
+}
+```
+
+### 7.2 Visual Encoding
+
+권장 relation color:
+
+- `supports`, `extends`: green
+- `contrasts`, `replaces`: red
+- `depends_on`, `implements`, `part_of`: blue
+- `follows_up`, `updates_decision`, `precedes`: orange
+- `abstracted_into`, `supports_concept`: purple
+- `context_for`, `source_for`, `summarizes`: teal
+- `analogy`, `weak_semantic_similarity`: gray
+
+권장 edge style:
+
+- `confidence >= 0.82`: solid edge
+- `0.60 <= confidence < 0.82`: dashed candidate edge
+- `confidence < 0.60`: faint graph-only edge, hidden by default
+
+권장 node style:
+
+- `salience: critical`: largest node
+- `salience: high`: large node
+- `semantic_density: hub`: ring or halo
+- `sensitivity: high`: hidden by default
+- `type: ai-chat-raw`: hidden by default
+
+권장 layout:
+
+- default: force-directed semantic graph
+- project view: group by `project`
+- area view: group by `area`
+- narrative view: group by `narrative_axis`
+- temporal view: sort/facet by `created`, `updates_decision`, `follows_up`
+
+### 7.3 Graph Tool Filters
+
+외부 tool은 최소한 다음 필터를 제공해야 한다.
+
+```text
+node.type
+node.project
+node.area
+node.tags
+node.salience
+node.semantic_density
+node.narrative_axis
+edge.relation
+edge.confidence
+edge.status
+edge.graph_only
+edge.write_to_obsidian
+```
+
+기본 preset:
+
+```text
+Curated Graph
+= status: linked AND confidence >= 0.82 AND graph_only = false
+
+Full Semantic Graph
+= all non-raw, non-sensitive nodes and all non-rejected edges
+
+Candidate Review
+= status: candidate OR confidence between 0.60 and 0.82
+
+Decision Chain
+= relation in [follows_up, updates_decision, replaces, precedes]
+
+Architecture Graph
+= relation in [depends_on, implements, part_of, enables]
+```
+
+### 7.4 Obsidian Projection
+
+Obsidian은 primary graph renderer가 아니다. Obsidian에는 다음만 선택적으로 남긴다.
+
+- high-confidence link의 `semantic_links` frontmatter
+- source note body의 `## 관련 노트`
+- candidate review note
+- Dataview dashboard
+
+Obsidian Graph View는 간단한 curated graph 확인용으로만 사용한다. Relation별 edge style이 필요하면 외부 graph tool을 사용한다.
+
+Obsidian Graph View 권장 필터:
+
+```text
+-path:00_Inbox/AI_Chats/Raw
+-path:_Agent
+-path:00_Inbox/Link_Candidates
+```
+
+### 7.5 Dataview Link Dashboard
+
+Obsidian 안에서 relation별 link를 탐색하기 위해 dashboard note를 만든다.
+
+예상 위치:
+
+```text
+_Agent/Reviews/Link Review.md
+_Agent/Graph/Semantic Graph Dashboard.md
+```
+
+Dataview 예:
+
+```dataview
+TABLE semantic_links.relation AS Relation,
+      semantic_links.target AS Target,
+      semantic_links.confidence AS Confidence,
+      linker_mode,
+      semantic_density
+FROM "30_Resources"
+WHERE semantic_links
+SORT file.mtime DESC
+```
+
+Pending candidate 검토:
+
+```dataview
+TABLE source_note, target_note, relation, confidence, decision
+FROM "00_Inbox/Link_Candidates"
+WHERE type = "link_candidate" AND status = "pending"
+SORT confidence DESC
+```
+
+### 7.6 CLI Visualization Summary
+
+`link-notes --dry-run`은 연결 후보를 사람이 읽기 쉽게 출력한다.
+
+```text
+Linker dry-run
+
+Scanned notes: 120
+Eligible notes: 58
+Skipped raw notes: 42
+Skipped sensitive notes: 3
+
+Processing:
+- 30_Resources/AI_Chat_Summaries/Hermes Remote LLM.md
+
+Candidates:
+- Remote LLM Server Setup.md
+  relation: supports
+  confidence: 0.88
+  action: would_write_obsidian
+
+- Agentic Memory Architecture.md
+  relation: abstracted_into
+  confidence: 0.74
+  action: would_create_candidate
+```
+
+`--json-report`는 외부 graph renderer가 바로 사용할 수 있는 run-level report를 출력한다.
+
+## 8. Implementation Order
+
+```text
+S001. Add SemanticLink and LinkCandidate data models
+S002. Add NoteRepresentation extractor
+S003. Add CandidateRetriever using metadata and tags
+S004. Add graph neighbor and recency retrievers
+S005. Add optional embedding retriever interface
+S006. Add Linker LLM prompt and strict output parser
+S007. Add link validation and threshold policy
+S008. Add semantic_edges.jsonl append writer
+S009. Add knowledge_graph.json snapshot writer
+S010. Add graph export schema for external visualization tool
+S011. Add optional frontmatter semantic_links writer
+S012. Add optional body ## 관련 노트 section writer
+S013. Add link candidate note workflow
+S014. Add link feedback storage and apply command
+S015. Add CLI command link-notes
+S016. Add review-links dashboard command
+S017. Add tests and README/helper documentation
+```
+
+## 9. Tests Required
+
+- candidate retrieval by metadata
+- candidate retrieval by tag overlap
+- candidate retrieval excludes raw notes
+- candidate retrieval excludes sensitive notes
+- graph neighbor candidate retrieval
+- recency candidate retrieval
+- Linker LLM output validation
+- invalid relation rejection
+- auto-link threshold behavior
+- candidate-link threshold behavior
+- graph-only weak edge behavior
+- duplicate edge prevention
+- frontmatter `semantic_links` update
+- body `## 관련 노트` update
+- `semantic_edges.jsonl` append
+- `knowledge_graph.json` snapshot generation
+- graph export contains visualization fields
+- graph export excludes raw/sensitive nodes by default
+- `--dry-run` writes nothing
+- feedback reject prevents re-suggestion
+- Obsidian dashboard note generation
+
+## 10. Definition of Done
+
+```bash
+secondbrain-agent link-notes --dry-run --limit 5
+```
+
+위 명령은 파일을 수정하지 않고 candidate links, relation, confidence, action을 보여줘야 한다.
+
+```bash
+secondbrain-agent link-notes --limit 5 --write-obsidian
+```
+
+위 명령은 다음을 생성해야 한다.
+
+```text
+- _Agent/Graph/semantic_edges.jsonl entries
+- _Agent/Graph/knowledge_graph.json snapshot
+- graph export fields needed by the external visualization tool
+- optional high-confidence links in source note semantic_links frontmatter
+- optional source note ## 관련 노트 section updates
+- 00_Inbox/Link_Candidates notes for medium-confidence links
+```
+
+```bash
+secondbrain-agent review-links
+```
+
+위 명령은 pending link candidates와 recent semantic links를 Obsidian dashboard로 보여줘야 한다.
+
+## 11. 구현 원칙
+
+- Remote LLM은 factual extraction과 compression에 집중한다.
+- Claude는 governance와 linking strategy에 집중한다.
+- Classifier는 note-to-note link를 직접 만들지 않는다.
+- Linker는 Project/Area classification을 중복하지 않는다.
+- Raw note link는 audit trail로 유지하되 semantic edge로 취급하지 않는다.
+- 별도 graph visualization tool을 primary 시각화 대상으로 삼는다.
+- Obsidian Graph View는 optional curated projection으로만 사용한다.
+- `_Agent/Graph`에는 weak/candidate/graph-only edge까지 보존하고, visualization에 필요한 node/edge metadata를 포함한다.
+- 모든 자동 결정은 confidence와 rationale을 기록한다.
+- 사용자가 approve/reject/correct할 수 있는 review flow를 유지한다.

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
 from secondbrain_agent.classifier import ClassificationResult
 from secondbrain_agent.llm import (
@@ -17,9 +18,13 @@ from secondbrain_agent.llm import (
 from secondbrain_agent.models import Conversation, Message
 from secondbrain_agent.summarizer import (
     _build_prompt,
+    LinkerMetadata,
+    SystemComponent,
+    parse_summary_response,
     render_summary_note,
     summary_note_filename,
     summarize_conversation,
+    summarize_conversation_with_metadata,
     title_filename,
     write_summary_note,
 )
@@ -292,6 +297,15 @@ class TestBuildPrompt:
         assert "candidate note drafts" in prompt
         assert "without consulting the original raw note" in prompt
 
+    def test_prompt_requests_linker_metadata_properties(self):
+        conv = _make_conv()
+        prompt = _build_prompt(conv)
+        assert "```linker-metadata" in prompt
+        assert "linker_summary" in prompt
+        assert "key_claims" in prompt
+        assert "Obsidian YAML properties" in prompt
+        assert "Do not generate full YAML frontmatter" in prompt
+
     def test_prompt_empty_conversation(self):
         conv = Conversation(source="x", source_id="y", title="Empty", created_at=_DT)
         prompt = _build_prompt(conv)
@@ -321,6 +335,57 @@ class TestSummarizeConversation:
         conv = _make_conv()
         summarize_conversation(conv, provider)
         assert "How do I reverse a list" in provider.calls[0]
+
+    def test_strips_linker_metadata_from_legacy_summary_return(self):
+        provider = MockProvider(
+            _CANNED_SUMMARY
+            + "\n```linker-metadata\n"
+            + "linker_summary: Python list reversal options.\n"
+            + "concepts:\n  - Python Lists\n"
+            + "decisions: []\n"
+            + "action_items: []\n"
+            + "```\n"
+        )
+        conv = _make_conv()
+        result = summarize_conversation(conv, provider)
+        assert "```linker-metadata" not in result
+        assert "## 핵심 요약" in result
+
+    def test_structured_summary_returns_metadata(self):
+        provider = MockProvider(
+            _CANNED_SUMMARY
+            + "\n```linker-metadata\n"
+            + "linker_summary: Python list reversal options.\n"
+            + "key_claims:\n  - list.reverse mutates the original list.\n"
+            + "decisions:\n  - Use slicing when preserving the original matters.\n"
+            + "action_items: []\n"
+            + "concepts:\n  - Python Lists\n"
+            + "system_components:\n"
+            + "  - component: Python Runtime\n"
+            + "    role: execution environment\n"
+            + "temporal_context:\n"
+            + "  stage: reference\n"
+            + "  follows_up: []\n"
+            + "  decision_timing: evergreen\n"
+            + "long_term_knowledge_candidates:\n"
+            + "  - Prefer slicing when a non-mutating reversed list is needed.\n"
+            + "has_decision: true\n"
+            + "decision_count: 1\n"
+            + "has_action_items: false\n"
+            + "actionable: false\n"
+            + "```\n"
+        )
+        conv = _make_conv()
+        result = summarize_conversation_with_metadata(conv, provider)
+        assert result.linker_metadata.linker_summary == "Python list reversal options."
+        assert result.linker_metadata.concepts == ["python-lists"]
+        assert result.linker_metadata.system_components[0].component == "python-runtime"
+        assert result.linker_metadata.decision_count == 1
+
+    def test_malformed_metadata_falls_back_safely(self):
+        result = parse_summary_response(_CANNED_SUMMARY + "\n```linker-metadata\n[broken\n```\n")
+        assert result.markdown_summary.startswith("## 핵심 요약")
+        assert result.linker_metadata.linker_summary == ""
 
 
 # ---------------------------------------------------------------------------
@@ -404,6 +469,29 @@ class TestRenderSummaryNoteFrontmatter:
         conv = _make_conv()
         note = render_summary_note(conv, _CANNED_SUMMARY)
         assert "source: \n" in note or "source: " in note
+
+    def test_frontmatter_includes_linker_metadata_when_provided(self):
+        conv = _make_conv()
+        metadata = LinkerMetadata(
+            linker_summary="Python list reversal options.",
+            key_claims=["list.reverse mutates the original list."],
+            decisions=["Use slicing when preserving the original matters."],
+            concepts=["python-lists"],
+            system_components=[
+                SystemComponent(component="python-runtime", role="execution environment")
+            ],
+            has_decision=True,
+            decision_count=1,
+        )
+        note = render_summary_note(conv, _CANNED_SUMMARY, linker_metadata=metadata)
+        parsed = yaml.safe_load(note.split("---", 2)[1])
+        assert parsed["linker_summary"] == "Python list reversal options."
+        assert parsed["key_claims"] == ["list.reverse mutates the original list."]
+        assert parsed["concepts"] == ["python-lists"]
+        assert parsed["system_components"] == [
+            {"component": "python-runtime", "role": "execution environment"}
+        ]
+        assert parsed["has_decision"] is True
 
 
 # ---------------------------------------------------------------------------

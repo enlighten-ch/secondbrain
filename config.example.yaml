@@ -124,6 +124,28 @@ classification:
   primary:
     provider: "remote"
 
+  linker_metadata:
+    enabled: true
+    write_remote_metadata: true
+    write_claude_strategy: true
+    default_max_auto_links: 3
+    default_max_candidate_links: 10
+    allowed_relation_priors:
+      - supports
+      - extends
+      - contrasts
+      - implements
+      - depends_on
+      - part_of
+      - updates_decision
+      - replaces
+      - follows_up
+      - example_of
+      - abstracted_into
+      - supports_concept
+      - source_for
+      - duplicates
+
   escalation:
     enabled: true
     provider: "claude"
@@ -138,6 +160,49 @@ classification:
   category_candidates_dir: "00_Inbox/Category_Candidates"
   classification_dir: "_Agent/Classification"
   reviews_dir: "_Agent/Reviews"
+
+linker:
+  enabled: true
+  graph_dir: "_Agent/Graph"
+  link_candidates_dir: "00_Inbox/Link_Candidates"
+  reviews_dir: "_Agent/Reviews"
+  max_candidates: 25
+  target_dirs:
+    - "30_Resources/AI_Chat_Summaries"
+    - "30_Resources/Syntheses"
+    - "40_Permanent/Candidates"
+    - "10_Projects"
+    - "20_Areas"
+    - "00_Inbox/Category_Candidates"
+  excluded_dirs:
+    - "00_Inbox/AI_Chats/Raw"
+    - "00_Inbox/AI_Chats/Needs_Review"
+    - "_Agent"
+    - ".obsidian"
+  thresholds:
+    auto_link: 0.82
+    candidate: 0.60
+  allowed_relations:
+    - supports
+    - extends
+    - contrasts
+    - implements
+    - depends_on
+    - duplicates
+    - summarizes
+    - example_of
+    - source_for
+    - context_for
+    - part_of
+    - enables
+    - updates_decision
+    - replaces
+    - follows_up
+    - precedes
+    - abstracted_into
+    - supports_concept
+    - analogy
+    - weak_semantic_similarity
 
 logs:
   # Directory where timestamped processing reports are written after each CLI run.

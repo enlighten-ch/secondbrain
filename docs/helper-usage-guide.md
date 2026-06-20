@@ -213,6 +213,69 @@ skip reason:
 - 대량 실행 전 반드시 `--dry-run`을 사용한다.
 - tag를 완전히 교체하는 `--set`은 기존 tag를 지우므로 좁은 directory에서 먼저 확인한다.
 
+## 3. Semantic Linker Commands
+
+명령:
+
+```bash
+secondbrain-agent link-notes
+secondbrain-agent review-links
+secondbrain-agent apply-link-feedback
+```
+
+목적:
+
+- summary, synthesis, project, area, permanent candidate note 사이의 semantic edge를 생성한다.
+- raw chat note는 기본적으로 semantic linking 대상에서 제외한다.
+- Project/Area 분류 link는 만들지 않는다. 이 링크는 `classify-notes`가 담당한다.
+- 모든 edge는 `_Agent/Graph/semantic_edges.jsonl`과 `_Agent/Graph/knowledge_graph.json`에 기록한다.
+- `--write-obsidian`을 줄 때만 high-confidence link를 note frontmatter/body에 선택적으로 projection한다.
+
+dry-run:
+
+```bash
+secondbrain-agent link-notes --limit 5 --dry-run
+secondbrain-agent link-notes --note "30_Resources/AI_Chat_Summaries/Example.md" --dry-run
+```
+
+실제 graph store 생성:
+
+```bash
+secondbrain-agent link-notes --limit 5
+```
+
+Obsidian note에도 strong link projection:
+
+```bash
+secondbrain-agent link-notes --limit 5 --write-obsidian
+```
+
+외부 graph 시각화 tool용 JSON report:
+
+```bash
+secondbrain-agent link-notes --limit 5 --json-report
+```
+
+link candidate 검토 dashboard 생성:
+
+```bash
+secondbrain-agent review-links
+```
+
+Obsidian에서 `00_Inbox/Link_Candidates` note의 `decision`을 `approve`, `reject`, `correct`로 수정한 뒤 적용:
+
+```bash
+secondbrain-agent apply-link-feedback --dry-run
+secondbrain-agent apply-link-feedback
+```
+
+주의:
+
+- `link-notes`는 remote LLM을 호출한다.
+- `--dry-run`도 후보 판단을 위해 LLM을 호출하지만 파일은 쓰지 않는다.
+- 별도 graph visualization tool은 `_Agent/Graph/knowledge_graph.json`을 primary input으로 사용한다.
+- Obsidian Graph View는 optional curated projection 용도로만 사용한다.
+
 ## 권장 작업 순서
 
 기존 summary note를 정리할 때:
@@ -231,3 +294,4 @@ python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_C
 | --- | --- | --- |
 | `scripts/backfill_note_titles.py` | H1/첫 본문 줄 기준으로 `title`과 파일명 정리 | 없음 |
 | `scripts/edit_note_tags.py` | frontmatter `tags` 일괄 편집, sanitize, 한글 tag 영어 변환 | `--translate-korean` 사용 시 remote LLM 호출 |
+| `secondbrain-agent link-notes` | note-to-note semantic edge 생성 및 graph export | 항상 remote LLM 호출 |

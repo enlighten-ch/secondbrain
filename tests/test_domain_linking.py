@@ -14,6 +14,7 @@ from secondbrain_agent.domain_linking import (
     build_domain_catalog,
     candidate_summary_notes,
     classify_note,
+    parse_link_decision,
     read_note,
     review_categories,
     review_policy,
@@ -142,6 +143,112 @@ def test_classify_note_auto_links_existing_domains(tmp_path: Path) -> None:
     assert fm["area_links"] == ["[[20_Areas/Knowledge Management]]"]
     assert "### Projects" in body
     assert "[[20_Areas/Knowledge Management]]" in body
+
+
+def test_classify_note_writes_linker_strategy_frontmatter(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
+    _write_note(vault / "20_Areas" / "Knowledge Management.md", {"title": "Knowledge Management"})
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
+        {"type": "ai-chat-summary", "title": "Remote LLM setup"},
+        "# Remote LLM setup\n\nBody",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+    provider = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.91,
+                    "rationale": "Matches implementation work.",
+                },
+                {
+                    "kind": "area",
+                    "title": "Knowledge Management",
+                    "confidence": 0.88,
+                    "rationale": "KG automation.",
+                },
+            ],
+            "new_categories": [],
+            "linker_strategy": {
+                "abstraction_level": "architecture",
+                "knowledge_role": "architecture_node",
+                "salience": "high",
+                "salience_reasons": ["Defines secondbrain architecture."],
+                "narrative_axis": ["Secondbrain System"],
+                "linker_mode": "architecture_linking",
+                "relation_priors": ["depends_on", "implements", "invalid_relation"],
+                "candidate_retrieval_policy": {
+                    "use_project_overlap": True,
+                    "use_area_overlap": False,
+                    "use_tag_overlap": True,
+                    "use_embedding_similarity": True,
+                    "use_graph_neighbors": False,
+                    "use_recency": True,
+                    "max_candidates": 12,
+                },
+                "semantic_density": "hub",
+                "max_auto_links": 6,
+                "max_candidate_links": 14,
+                "distinguishing_features": ["Architecture note, not command note."],
+                "concept_abstraction_candidates": ["Agent tool separation"],
+            },
+            "rationale": "Strong existing match.",
+        }
+    )
+
+    decision = classify_note(summary, catalog, provider, claude_provider=None)
+    apply_link_decision(summary, decision, catalog)
+    fm, _ = read_note(summary)
+
+    assert decision.linker_strategy is not None
+    assert fm["abstraction_level"] == "architecture"
+    assert fm["knowledge_role"] == "architecture_node"
+    assert fm["salience"] == "high"
+    assert fm["narrative_axis"] == ["secondbrain-system"]
+    assert fm["linker_mode"] == "architecture_linking"
+    assert fm["relation_priors"] == ["depends_on", "implements"]
+    assert fm["candidate_retrieval_policy"]["use_area_overlap"] is False
+    assert fm["candidate_retrieval_policy"]["max_candidates"] == 12
+    assert fm["semantic_density"] == "hub"
+    assert fm["max_auto_links"] == 6
+    assert fm["concept_abstraction_candidates"] == ["Agent tool separation"]
+    assert "linker_strategy" in provider.prompts[0]
+    assert "Do NOT create note-to-note links" in provider.prompts[0]
+
+
+def test_parse_link_decision_normalizes_invalid_linker_strategy_values() -> None:
+    decision = parse_link_decision(
+        json.dumps(
+            {
+                "matches": [],
+                "new_categories": [],
+                "linker_strategy": {
+                    "abstraction_level": "nonsense",
+                    "knowledge_role": "bad-role",
+                    "salience": "huge",
+                    "linker_mode": "manual-review",
+                    "relation_priors": ["supports", "bad"],
+                    "semantic_density": "wide",
+                    "max_auto_links": "4",
+                    "max_candidate_links": "bad",
+                },
+                "rationale": "Bad enum values should normalize.",
+            }
+        )
+    )
+
+    assert decision.linker_strategy is not None
+    assert decision.linker_strategy.abstraction_level == "summary"
+    assert decision.linker_strategy.knowledge_role == "working_summary"
+    assert decision.linker_strategy.salience == "medium"
+    assert decision.linker_strategy.linker_mode == "manual_review"
+    assert decision.linker_strategy.relation_priors == ["supports"]
+    assert decision.linker_strategy.semantic_density == "medium"
+    assert decision.linker_strategy.max_auto_links == 4
+    assert decision.linker_strategy.max_candidate_links == 10
 
 
 def test_classify_note_escalates_when_only_one_axis_is_confident(tmp_path: Path) -> None:

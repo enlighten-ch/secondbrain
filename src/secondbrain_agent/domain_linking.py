@@ -19,6 +19,57 @@ _FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n?", re.DOTALL)
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]+?)\s*```")
 _H1_RE = re.compile(r"^#\s+(.+)", re.MULTILINE)
 
+_ABSTRACTION_LEVELS = {
+    "raw_episode",
+    "summary",
+    "implementation_detail",
+    "technical_decision",
+    "architecture",
+    "principle",
+    "strategy",
+    "research_idea",
+    "permanent_concept",
+}
+_KNOWLEDGE_ROLES = {
+    "source_evidence",
+    "working_summary",
+    "decision_record",
+    "architecture_node",
+    "implementation_note",
+    "concept_note",
+    "synthesis_note",
+    "review_note",
+    "candidate_permanent",
+}
+_SALIENCE_VALUES = {"low", "medium", "high", "critical"}
+_LINKER_MODES = {
+    "minimal",
+    "same_project_only",
+    "semantic_similarity",
+    "architecture_linking",
+    "decision_chain",
+    "research_synthesis",
+    "privacy_sensitive",
+    "manual_review",
+}
+_SEMANTIC_DENSITIES = {"low", "medium", "high", "hub"}
+_RELATION_PRIORS = {
+    "supports",
+    "extends",
+    "contrasts",
+    "implements",
+    "depends_on",
+    "part_of",
+    "updates_decision",
+    "replaces",
+    "follows_up",
+    "example_of",
+    "abstracted_into",
+    "supports_concept",
+    "source_for",
+    "duplicates",
+}
+
 
 @dataclass(frozen=True)
 class ClassificationAxis:
@@ -125,6 +176,65 @@ class LinkDecision:
     matches: list[DomainMatch] = field(default_factory=list)
     new_categories: list[CategoryProposal] = field(default_factory=list)
     rationale: str = ""
+    linker_strategy: "LinkerStrategy | None" = None
+
+
+@dataclass(frozen=True)
+class CandidateRetrievalPolicy:
+    use_project_overlap: bool = True
+    use_area_overlap: bool = True
+    use_tag_overlap: bool = True
+    use_embedding_similarity: bool = True
+    use_graph_neighbors: bool = True
+    use_recency: bool = True
+    max_candidates: int = 25
+
+    def to_frontmatter(self) -> dict[str, Any]:
+        return {
+            "use_project_overlap": self.use_project_overlap,
+            "use_area_overlap": self.use_area_overlap,
+            "use_tag_overlap": self.use_tag_overlap,
+            "use_embedding_similarity": self.use_embedding_similarity,
+            "use_graph_neighbors": self.use_graph_neighbors,
+            "use_recency": self.use_recency,
+            "max_candidates": self.max_candidates,
+        }
+
+
+@dataclass(frozen=True)
+class LinkerStrategy:
+    abstraction_level: str = "summary"
+    knowledge_role: str = "working_summary"
+    salience: str = "medium"
+    salience_reasons: list[str] = field(default_factory=list)
+    narrative_axis: list[str] = field(default_factory=list)
+    linker_mode: str = "semantic_similarity"
+    relation_priors: list[str] = field(default_factory=list)
+    candidate_retrieval_policy: CandidateRetrievalPolicy = field(
+        default_factory=CandidateRetrievalPolicy
+    )
+    semantic_density: str = "medium"
+    max_auto_links: int = 3
+    max_candidate_links: int = 10
+    distinguishing_features: list[str] = field(default_factory=list)
+    concept_abstraction_candidates: list[str] = field(default_factory=list)
+
+    def to_frontmatter(self) -> dict[str, Any]:
+        return {
+            "abstraction_level": self.abstraction_level,
+            "knowledge_role": self.knowledge_role,
+            "salience": self.salience,
+            "salience_reasons": self.salience_reasons,
+            "narrative_axis": self.narrative_axis,
+            "linker_mode": self.linker_mode,
+            "relation_priors": self.relation_priors,
+            "candidate_retrieval_policy": self.candidate_retrieval_policy.to_frontmatter(),
+            "semantic_density": self.semantic_density,
+            "max_auto_links": self.max_auto_links,
+            "max_candidate_links": self.max_candidate_links,
+            "distinguishing_features": self.distinguishing_features,
+            "concept_abstraction_candidates": self.concept_abstraction_candidates,
+        }
 
 
 def axes_from_config(classification_cfg: dict[str, Any]) -> list[ClassificationAxis]:
@@ -382,6 +492,7 @@ def classify_note(
                 primary_auto_new,
                 resolved_axes,
             ),
+            linker_strategy=primary.linker_strategy,
         )
 
     should_escalate = (
@@ -426,6 +537,7 @@ def classify_note(
                     claude_auto_new,
                     resolved_axes,
                 ),
+                linker_strategy=escalated.linker_strategy or primary.linker_strategy,
             )
         if primary_confident or primary_auto_new:
             return LinkDecision(
@@ -444,6 +556,7 @@ def classify_note(
                     primary_auto_new,
                     resolved_axes,
                 ),
+                linker_strategy=escalated.linker_strategy or primary.linker_strategy,
             )
         strong_new = [
             p
@@ -458,6 +571,7 @@ def classify_note(
                 matches=claude_confident,
                 new_categories=strong_new,
                 rationale=escalated.rationale,
+                linker_strategy=escalated.linker_strategy or primary.linker_strategy,
             )
         return LinkDecision(
             status="needs_review",
@@ -466,6 +580,7 @@ def classify_note(
             matches=claude_confident,
             new_categories=escalated.new_categories,
             rationale=escalated.rationale or "Claude escalation did not produce a confident decision.",
+            linker_strategy=escalated.linker_strategy or primary.linker_strategy,
         )
 
     return LinkDecision(
@@ -475,6 +590,7 @@ def classify_note(
         matches=_validated_matches(primary.matches, catalog),
         new_categories=primary.new_categories,
         rationale=primary.rationale or "Remote classifier confidence was too low.",
+        linker_strategy=primary.linker_strategy,
     )
 
 
@@ -538,6 +654,14 @@ Rules:
   that specific axis.
 - Return JSON only. Do not include markdown fences unless unavoidable.
 - Confidence must be between 0.0 and 1.0.
+- In addition to axis classification, produce "linker_strategy".
+- Do NOT create note-to-note links here.
+- Do NOT infer links to specific vault notes.
+- Do NOT generate YAML frontmatter.
+- Only decide the current note's linking strategy and relation priors.
+- "linker_strategy" must be present even when classification confidence is low.
+- If uncertain, choose conservative enum values and explain uncertainty in
+  salience_reasons or distinguishing_features.
 
 Configured classification axes:
 {axes_json}
@@ -559,6 +683,29 @@ Return exactly this JSON shape:
   "new_categories": [
     {{"kind": "axis key", "title": "new title", "confidence": 0.0, "rationale": "...", "suggested_parent": ""}}
   ],
+  "linker_strategy": {{
+    "abstraction_level": "summary",
+    "knowledge_role": "working_summary",
+    "salience": "medium",
+    "salience_reasons": ["..."],
+    "narrative_axis": ["secondbrain-system"],
+    "linker_mode": "semantic_similarity",
+    "relation_priors": ["supports", "extends"],
+    "candidate_retrieval_policy": {{
+      "use_project_overlap": true,
+      "use_area_overlap": true,
+      "use_tag_overlap": true,
+      "use_embedding_similarity": true,
+      "use_graph_neighbors": true,
+      "use_recency": true,
+      "max_candidates": 25
+    }},
+    "semantic_density": "medium",
+    "max_auto_links": 3,
+    "max_candidate_links": 10,
+    "distinguishing_features": ["..."],
+    "concept_abstraction_candidates": ["..."]
+  }},
   "rationale": "short explanation"
 }}
 """
@@ -623,7 +770,118 @@ def parse_link_decision(raw: str, method: str = "unknown") -> LinkDecision:
         matches=matches,
         new_categories=proposals,
         rationale=str(data.get("rationale", "")),
+        linker_strategy=_parse_linker_strategy(data.get("linker_strategy")),
     )
+
+
+def _parse_linker_strategy(value: Any) -> LinkerStrategy | None:
+    if not isinstance(value, dict):
+        return None
+    policy = value.get("candidate_retrieval_policy")
+    if not isinstance(policy, dict):
+        policy = {}
+    return LinkerStrategy(
+        abstraction_level=_enum_value(
+            value.get("abstraction_level"),
+            _ABSTRACTION_LEVELS,
+            "summary",
+        ),
+        knowledge_role=_enum_value(
+            value.get("knowledge_role"),
+            _KNOWLEDGE_ROLES,
+            "working_summary",
+        ),
+        salience=_enum_value(value.get("salience"), _SALIENCE_VALUES, "medium"),
+        salience_reasons=_string_list(value.get("salience_reasons")),
+        narrative_axis=_slug_list(value.get("narrative_axis")),
+        linker_mode=_enum_value(value.get("linker_mode"), _LINKER_MODES, "semantic_similarity"),
+        relation_priors=_enum_list(value.get("relation_priors"), _RELATION_PRIORS),
+        candidate_retrieval_policy=CandidateRetrievalPolicy(
+            use_project_overlap=_bool_value(policy.get("use_project_overlap"), True),
+            use_area_overlap=_bool_value(policy.get("use_area_overlap"), True),
+            use_tag_overlap=_bool_value(policy.get("use_tag_overlap"), True),
+            use_embedding_similarity=_bool_value(
+                policy.get("use_embedding_similarity"),
+                True,
+            ),
+            use_graph_neighbors=_bool_value(policy.get("use_graph_neighbors"), True),
+            use_recency=_bool_value(policy.get("use_recency"), True),
+            max_candidates=_int_value(policy.get("max_candidates"), 25),
+        ),
+        semantic_density=_enum_value(
+            value.get("semantic_density"),
+            _SEMANTIC_DENSITIES,
+            "medium",
+        ),
+        max_auto_links=_int_value(value.get("max_auto_links"), 3),
+        max_candidate_links=_int_value(value.get("max_candidate_links"), 10),
+        distinguishing_features=_string_list(value.get("distinguishing_features")),
+        concept_abstraction_candidates=_string_list(
+            value.get("concept_abstraction_candidates")
+        ),
+    )
+
+
+def _enum_value(value: Any, allowed: set[str], default: str) -> str:
+    text = str(value or "").strip().lower().replace("-", "_")
+    return text if text in allowed else default
+
+
+def _enum_list(value: Any, allowed: set[str]) -> list[str]:
+    result = []
+    for item in _string_list(value):
+        normalized = item.strip().lower().replace("-", "_").replace(" ", "_")
+        normalized = re.sub(r"[^a-z0-9_/]+", "_", normalized).strip("_/")
+        if normalized in allowed and normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def _slug_list(value: Any) -> list[str]:
+    result = []
+    for item in _string_list(value):
+        slug = item.strip().lower().replace(" ", "-").replace("_", "-")
+        slug = re.sub(r"[^a-z0-9/-]+", "-", slug)
+        slug = re.sub(r"-{2,}", "-", slug).strip("-/")
+        if slug and slug not in result:
+            result.append(slug)
+    return result
+
+
+def _string_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, list):
+        values = value
+    else:
+        values = [value]
+    result = []
+    for item in values:
+        text = str(item).strip()
+        if text:
+            result.append(text)
+    return result
+
+
+def _bool_value(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "yes", "1"}:
+            return True
+        if lowered in {"false", "no", "0"}:
+            return False
+    return default
+
+
+def _int_value(value: Any, default: int) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
 
 
 def _coerce_confidence(value: Any) -> float:
@@ -783,6 +1041,7 @@ def apply_link_decision(
         {
             **axis_frontmatter,
             **scalar_axis_frontmatter,
+            **_linker_strategy_frontmatter(decision.linker_strategy),
             "classification_status": decision.status,
             "classification_method": decision.method,
             "classification_confidence": round(decision.confidence, 3),
@@ -799,6 +1058,10 @@ def apply_link_decision(
     )
     write_note(note_path, fm, body)
     return links
+
+
+def _linker_strategy_frontmatter(strategy: LinkerStrategy | None) -> dict[str, Any]:
+    return strategy.to_frontmatter() if strategy is not None else {}
 
 
 def _scalar_axis_frontmatter(

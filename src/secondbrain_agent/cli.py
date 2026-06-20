@@ -24,6 +24,19 @@ from secondbrain_agent.llm import (
     OpenAICompatibleProvider,
     OpenAIProvider,
 )
+from secondbrain_agent.linker import (
+    ALLOWED_RELATIONS,
+    DEFAULT_EXCLUDED_DIRS as LINKER_DEFAULT_EXCLUDED_DIRS,
+    DEFAULT_TARGET_DIRS as LINKER_DEFAULT_TARGET_DIRS,
+    apply_link_feedback as apply_semantic_link_feedback,
+    apply_obsidian_links,
+    link_note,
+    target_note_paths as linker_target_note_paths,
+    write_graph_events,
+    write_knowledge_graph_snapshot,
+    write_link_candidates,
+    write_link_review_dashboard,
+)
 from secondbrain_agent.domain_linking import (
     apply_feedback as apply_category_feedback,
     apply_link_decision,
@@ -53,7 +66,11 @@ from secondbrain_agent.privacy import PrivacyFilter, write_needs_review_note
 from secondbrain_agent.raw_notes import find_unprocessed_raw_chat_notes
 from secondbrain_agent.report import ProcessingReport, _default_next_actions, write_report
 from secondbrain_agent.skill_registry import SkillRegistry
-from secondbrain_agent.summarizer import summarize_conversation, summary_note_filename, write_summary_note
+from secondbrain_agent.summarizer import (
+    summarize_conversation_with_metadata,
+    summary_note_filename,
+    write_summary_note,
+)
 from secondbrain_agent.permanent_candidate import (
     PermanentCandidateGenerator,
     is_permanent_candidate,
@@ -353,6 +370,86 @@ def _classification_escalation_settings(classification_cfg: dict) -> dict[str, o
     }
 
 
+def _linker_config(cfg: dict) -> dict:
+    linker_cfg = cfg.get("linker", {}) or {}
+    if not isinstance(linker_cfg, dict):
+        raise click.ClickException("Invalid config value: linker must be a map.")
+    return linker_cfg
+
+
+def _linker_paths(cfg: dict) -> tuple[Path, dict, Path, Path, Path]:
+    vault_path = Path(cfg["obsidian"]["vault_path"])
+    linker_cfg = _linker_config(cfg)
+    graph_dir = vault_path / str(linker_cfg.get("graph_dir", "_Agent/Graph"))
+    candidates_dir = vault_path / str(
+        linker_cfg.get("link_candidates_dir", "00_Inbox/Link_Candidates")
+    )
+    reviews_dir = vault_path / str(linker_cfg.get("reviews_dir", "_Agent/Reviews"))
+    return vault_path, linker_cfg, graph_dir, candidates_dir, reviews_dir
+
+
+def _linker_thresholds(linker_cfg: dict) -> dict[str, float]:
+    thresholds = linker_cfg.get("thresholds") or {}
+    if not isinstance(thresholds, dict):
+        raise click.ClickException("Invalid config value: linker.thresholds must be a map.")
+    return {
+        "auto_link_threshold": float(thresholds.get("auto_link", 0.82)),
+        "candidate_threshold": float(thresholds.get("candidate", 0.60)),
+    }
+
+
+def _linker_target_dirs(cfg: dict, linker_cfg: dict) -> list[str]:
+    values = linker_cfg.get("target_dirs")
+    if values is None:
+        classification = cfg.get("classification", {}) or {}
+        values = classification.get("target_dirs") or LINKER_DEFAULT_TARGET_DIRS
+        classification_axes = classification.get("axes") or []
+        if isinstance(classification_axes, list):
+            axis_dirs = [
+                str(axis.get("target_dir") or "")
+                for axis in classification_axes
+                if isinstance(axis, dict) and axis.get("target_dir")
+            ]
+            values = [*values, *axis_dirs]
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, list):
+        raise click.ClickException("Invalid config value: linker.target_dirs must be a list.")
+    return list(dict.fromkeys(str(value) for value in values if str(value).strip()))
+
+
+def _linker_excluded_dirs(linker_cfg: dict) -> list[str]:
+    values = linker_cfg.get("excluded_dirs", LINKER_DEFAULT_EXCLUDED_DIRS)
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, list):
+        raise click.ClickException("Invalid config value: linker.excluded_dirs must be a list.")
+    return [str(value) for value in values]
+
+
+def _linker_allowed_relations(linker_cfg: dict) -> list[str]:
+    values = linker_cfg.get("allowed_relations", sorted(ALLOWED_RELATIONS))
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, list):
+        raise click.ClickException("Invalid config value: linker.allowed_relations must be a list.")
+    return [str(value) for value in values]
+
+
+def _linker_settings(linker_cfg: dict) -> dict[str, object]:
+    thresholds = _linker_thresholds(linker_cfg)
+    return {
+        "linker.graph_dir": linker_cfg.get("graph_dir", "_Agent/Graph"),
+        "linker.link_candidates_dir": linker_cfg.get(
+            "link_candidates_dir",
+            "00_Inbox/Link_Candidates",
+        ),
+        "linker.thresholds": ", ".join(
+            f"{key}={value}" for key, value in thresholds.items()
+        ),
+    }
+
+
 @click.group()
 @click.option(
     "--config", "config_path", default="config.yaml", show_default=True,
@@ -554,7 +651,7 @@ def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
                 if sensitivity.is_sensitive
                 else conv
             )
-            summary = summarize_conversation(llm_conv, provider)
+            summary_result = summarize_conversation_with_metadata(llm_conv, provider)
             action_items = ActionItemExtractor(provider).extract(llm_conv)
             classification = Classifier(
                 provider,
@@ -563,11 +660,12 @@ def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
             ).classify(llm_conv)
             written_summary_path = write_summary_note(
                 conv,
-                summary,
+                summary_result.markdown_summary,
                 summary_notes_dir,
                 action_items=action_items,
                 classification=classification,
                 raw_note_path=raw_note_path.stem,
+                linker_metadata=summary_result.linker_metadata,
             )
             if raw_note_path.exists():
                 update_raw_note_processed(
@@ -993,6 +1091,11 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                     "confidence": decision.confidence,
                     "matches": [m.__dict__ for m in decision.matches],
                     "new_categories": [c.__dict__ for c in decision.new_categories],
+                    "linker_strategy": (
+                        decision.linker_strategy.to_frontmatter()
+                        if decision.linker_strategy
+                        else None
+                    ),
                     "rationale": decision.rationale,
                 },
             )
@@ -1050,6 +1153,20 @@ def _format_classification_result(
             )
     if not axis_keys and not decision.matches and not decision.new_categories:
         lines.append("  - (none)")
+    strategy = getattr(decision, "linker_strategy", None)
+    if strategy is not None:
+        lines.extend(
+            [
+                "Linker strategy:",
+                f"  - abstraction_level: {strategy.abstraction_level}",
+                f"  - knowledge_role: {strategy.knowledge_role}",
+                f"  - salience: {strategy.salience}",
+                f"  - linker_mode: {strategy.linker_mode}",
+                f"  - semantic_density: {strategy.semantic_density}",
+                "  - relation_priors: "
+                + (", ".join(strategy.relation_priors) if strategy.relation_priors else "(none)"),
+            ]
+        )
     if outputs:
         lines.extend(["결과:", *[f"  - {output}" for output in outputs if output]])
     lines.append("Rationale:")
@@ -1066,6 +1183,224 @@ def _format_classification_result(
     if not axis_rationales and not decision.rationale:
         lines.append("  - (none)")
     return "\n".join(lines) + "\n"
+
+
+@main.command(name="link-notes")
+@click.option("--note", "note_path", default=None, help="Specific note path to link.")
+@click.option("--limit", type=int, default=None, help="Maximum source notes to process.")
+@click.option("--dry-run", is_flag=True, help="Preview links without writing files.")
+@click.option("--json-report", is_flag=True, help="Print a machine-readable JSON report.")
+@click.option("--write-obsidian", is_flag=True, help="Project strong links into Obsidian notes.")
+@click.option("--include-sensitive", is_flag=True, help="Include sensitivity: high notes.")
+@click.pass_context
+def link_notes(
+    ctx: click.Context,
+    note_path: str | None,
+    limit: int | None,
+    dry_run: bool,
+    json_report: bool,
+    write_obsidian: bool,
+    include_sensitive: bool,
+) -> None:
+    """Create semantic note-to-note links and graph exports."""
+    cfg = ctx.obj["cfg"]
+    vault_path, linker_cfg, graph_dir, candidates_dir, _ = _linker_paths(cfg)
+    target_dirs = _linker_target_dirs(cfg, linker_cfg)
+    excluded_dirs = _linker_excluded_dirs(linker_cfg)
+    allowed_relations = _linker_allowed_relations(linker_cfg)
+    thresholds = _linker_thresholds(linker_cfg)
+    max_candidates = _required_int(
+        linker_cfg,
+        "max_candidates",
+        "linker",
+    ) if "max_candidates" in linker_cfg else 25
+    _print_run_settings(
+        ctx,
+        "link-notes",
+        {
+            "dry_run": dry_run,
+            "limit": limit if limit is not None else "(none)",
+            "note": note_path or "(all eligible)",
+            "write_obsidian": write_obsidian,
+            "include_sensitive": include_sensitive,
+            "target_dirs": ", ".join(target_dirs),
+            "excluded_dirs": ", ".join(excluded_dirs),
+            **_linker_settings(linker_cfg),
+            **_llm_settings(cfg),
+        },
+    )
+
+    all_notes = linker_target_note_paths(
+        vault_path,
+        target_dirs=target_dirs,
+        excluded_dirs=excluded_dirs,
+        include_sensitive=include_sensitive,
+    )
+    if note_path:
+        source = _resolve_vault_note(vault_path, note_path)
+        source_notes = [source] if source.exists() else []
+        if source.exists() and source not in all_notes:
+            all_notes.append(source)
+    else:
+        source_notes = all_notes[: limit if limit is not None else None]
+    if not source_notes:
+        click.echo("No eligible notes found for linking.")
+        return
+
+    provider = _build_llm_provider(cfg)
+    report = {
+        "scanned_notes": len(all_notes),
+        "processed_notes": [],
+        "linked": 0,
+        "candidate": 0,
+        "graph_only": 0,
+    }
+    all_links = []
+    if dry_run:
+        click.echo("Linker dry-run\n")
+
+    for source in source_notes:
+        result = link_note(
+            source,
+            vault_path,
+            provider,
+            note_paths=all_notes,
+            max_candidates=max_candidates,
+            auto_link_threshold=thresholds["auto_link_threshold"],
+            candidate_threshold=thresholds["candidate_threshold"],
+            write_obsidian=write_obsidian,
+            allowed_relations=allowed_relations,
+        )
+        all_links.extend(result.links)
+        if not dry_run:
+            write_graph_events(graph_dir, result.links)
+            apply_obsidian_links(source, result.links, dry_run=not write_obsidian)
+            write_link_candidates(vault_path, candidates_dir, result.links)
+        counts = {
+            "linked": len(result.linked),
+            "candidate": len(result.candidate_links),
+            "graph_only": len([link for link in result.links if link.status == "graph_only"]),
+        }
+        report["linked"] += counts["linked"]
+        report["candidate"] += counts["candidate"]
+        report["graph_only"] += counts["graph_only"]
+        report["processed_notes"].append(
+            {
+                "source": str(source.relative_to(vault_path)),
+                "candidate_count": len(result.candidates),
+                "links": [link.to_event() for link in result.links],
+                "rejected_candidates": result.rejected_candidates,
+            }
+        )
+        click.echo(_format_linker_result(result, source.relative_to(vault_path), dry_run=dry_run))
+
+    if not dry_run:
+        write_knowledge_graph_snapshot(vault_path, graph_dir, all_notes, all_links)
+
+    click.echo(
+        f"Done: {len(source_notes)} note(s) linked; "
+        f"{report['linked']} linked, {report['candidate']} candidate, "
+        f"{report['graph_only']} graph_only."
+    )
+    if json_report:
+        click.echo(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+def _resolve_vault_note(vault_path: Path, value: str) -> Path:
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return path
+    if path.suffix != ".md":
+        path = path.with_suffix(".md")
+    return vault_path / path
+
+
+def _format_linker_result(result, note_path: Path, *, dry_run: bool) -> str:
+    lines = [
+        "[링크결과]",
+        f"노트: {note_path}",
+        f"후보 수: {len(result.candidates)}",
+    ]
+    if not result.links:
+        lines.append("링크: (none)")
+        return "\n".join(lines) + "\n"
+    lines.append("링크:")
+    for link in result.links:
+        action = {
+            "linked": "would_write_obsidian" if dry_run and link.write_to_obsidian else "write_obsidian" if link.write_to_obsidian else "graph_linked",
+            "candidate": "would_create_candidate" if dry_run else "create_candidate",
+            "graph_only": "graph_only",
+        }.get(link.status, link.status)
+        lines.extend(
+            [
+                f"  - {link.target_path}",
+                f"    relation: {link.relation}",
+                f"    confidence: {link.confidence:.2f}",
+                f"    status: {link.status}",
+                f"    action: {action}",
+                f"    rationale: {' '.join(link.rationale.split())}",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+@main.command(name="review-links")
+@click.pass_context
+def review_links(ctx: click.Context) -> None:
+    """Write an Obsidian dashboard for pending semantic link candidates."""
+    cfg = ctx.obj["cfg"]
+    vault_path, linker_cfg, _, candidates_dir, reviews_dir = _linker_paths(cfg)
+    review_path = reviews_dir / "Link Review.md"
+    _print_run_settings(
+        ctx,
+        "review-links",
+        {
+            "link_candidates_dir": candidates_dir,
+            "review_path": review_path,
+            **_linker_settings(linker_cfg),
+        },
+    )
+    out_path = write_link_review_dashboard(vault_path, candidates_dir, review_path)
+    click.echo(f"Link review written to: {out_path}")
+
+
+@main.command(name="apply-link-feedback")
+@click.option("--dry-run", is_flag=True, help="Preview feedback application without writing files.")
+@click.pass_context
+def apply_link_feedback(ctx: click.Context, dry_run: bool) -> None:
+    """Apply approve/reject/correct decisions from link candidate notes."""
+    cfg = ctx.obj["cfg"]
+    vault_path, linker_cfg, graph_dir, candidates_dir, _ = _linker_paths(cfg)
+    target_dirs = _linker_target_dirs(cfg, linker_cfg)
+    excluded_dirs = _linker_excluded_dirs(linker_cfg)
+    _print_run_settings(
+        ctx,
+        "apply-link-feedback",
+        {
+            "dry_run": dry_run,
+            "link_candidates_dir": candidates_dir,
+            "graph_dir": graph_dir,
+            **_linker_settings(linker_cfg),
+        },
+    )
+    actions = apply_semantic_link_feedback(
+        vault_path,
+        candidates_dir,
+        graph_dir,
+        dry_run=dry_run,
+    )
+    if not dry_run and actions:
+        notes = linker_target_note_paths(
+            vault_path,
+            target_dirs=target_dirs,
+            excluded_dirs=excluded_dirs,
+        )
+        write_knowledge_graph_snapshot(vault_path, graph_dir, notes)
+    if actions:
+        for action in actions:
+            click.echo(action)
+    else:
+        click.echo("No link feedback actions found.")
 
 
 @main.command(name="review-categories")

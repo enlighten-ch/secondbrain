@@ -19,6 +19,7 @@ from secondbrain_agent.cli import (
 from secondbrain_agent.domain_linking import CategoryProposal, DomainMatch, LinkDecision
 from secondbrain_agent.domain_linking import legacy_axes
 from secondbrain_agent.llm import OpenAICompatibleProvider
+from secondbrain_agent.llm import LLMProvider
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -144,6 +145,43 @@ tags:
     return dest
 
 
+class _FakeLinkerProvider(LLMProvider):
+    def __init__(self, response: dict) -> None:
+        self.response = response
+
+    def complete(self, prompt: str) -> str:
+        return json.dumps(self.response)
+
+
+def _write_summary_note_for_linker(
+    cfg: dict,
+    name: str,
+    *,
+    project: str = "secondbrain",
+    tags: list[str] | None = None,
+) -> Path:
+    path = Path(cfg["obsidian"]["vault_path"]) / "summaries" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "---\n"
+        + yaml.safe_dump(
+            {
+                "type": "ai-chat-summary",
+                "title": Path(name).stem,
+                "project": project,
+                "tags": tags or ["secondbrain"],
+                "sensitivity": "normal",
+            },
+            sort_keys=False,
+            allow_unicode=True,
+        )
+        + "---\n"
+        + f"# {Path(name).stem}\n\n## 핵심 요약\nSummary.\n\n## 중요한 인사이트\n- Insight\n",
+        encoding="utf-8",
+    )
+    return path
+
+
 class TestScanAdditional:
     def test_empty_imports_dir(self, tmp_path):
         cfg = _make_config(tmp_path)
@@ -213,6 +251,131 @@ class TestClassificationCommands:
 
         assert "project: secondbrain (existing, confidence=0.91)" in output
         assert "area: (unclassified, confidence=0.00)" in output
+
+
+class TestLinkerCommands:
+    def _cfg_with_linker(self, tmp_path: Path) -> tuple[dict, Path]:
+        cfg = _make_config(tmp_path)
+        cfg["linker"] = {
+            "graph_dir": "_Agent/Graph",
+            "link_candidates_dir": "00_Inbox/Link_Candidates",
+            "reviews_dir": "_Agent/Reviews",
+            "target_dirs": ["summaries"],
+            "excluded_dirs": ["_Agent"],
+            "thresholds": {"auto_link": 0.82, "candidate": 0.60},
+            "max_candidates": 10,
+            "allowed_relations": ["supports", "analogy"],
+        }
+        config_path = _write_config(tmp_path, cfg)
+        return cfg, config_path
+
+    def test_link_notes_dry_run_writes_nothing(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+        _write_summary_note_for_linker(cfg, "source.md")
+        _write_summary_note_for_linker(cfg, "target.md")
+        provider = _FakeLinkerProvider(
+            {
+                "links": [
+                    {
+                        "target": "[[summaries/target]]",
+                        "target_path": "summaries/target.md",
+                        "relation": "supports",
+                        "confidence": 0.9,
+                        "rationale": "Strong support.",
+                        "evidence": [],
+                        "write_to_obsidian": True,
+                        "graph_only": False,
+                    }
+                ],
+                "rejected_candidates": [],
+            }
+        )
+
+        with patch("secondbrain_agent.cli._build_llm_provider", return_value=provider):
+            result = CliRunner().invoke(
+                main,
+                [
+                    "--config",
+                    str(config_path),
+                    "link-notes",
+                    "--note",
+                    "summaries/source.md",
+                    "--dry-run",
+                    "--write-obsidian",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "Linker dry-run" in result.output
+        assert "would_write_obsidian" in result.output
+        graph_dir = Path(cfg["obsidian"]["vault_path"]) / "_Agent" / "Graph"
+        assert not (graph_dir / "semantic_edges.jsonl").exists()
+        assert not (graph_dir / "knowledge_graph.json").exists()
+
+    def test_link_notes_writes_graph_candidate_and_obsidian_projection(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+        source = _write_summary_note_for_linker(cfg, "source.md")
+        _write_summary_note_for_linker(cfg, "target.md")
+        _write_summary_note_for_linker(cfg, "medium.md")
+        provider = _FakeLinkerProvider(
+            {
+                "links": [
+                    {
+                        "target": "[[summaries/target]]",
+                        "target_path": "summaries/target.md",
+                        "relation": "supports",
+                        "confidence": 0.9,
+                        "rationale": "Strong support.",
+                        "evidence": [],
+                        "write_to_obsidian": True,
+                        "graph_only": False,
+                    },
+                    {
+                        "target": "[[summaries/medium]]",
+                        "target_path": "summaries/medium.md",
+                        "relation": "analogy",
+                        "confidence": 0.7,
+                        "rationale": "Medium analogy.",
+                        "evidence": [],
+                        "write_to_obsidian": False,
+                        "graph_only": False,
+                    },
+                ],
+                "rejected_candidates": [],
+            }
+        )
+
+        with patch("secondbrain_agent.cli._build_llm_provider", return_value=provider):
+            result = CliRunner().invoke(
+                main,
+                [
+                    "--config",
+                    str(config_path),
+                    "link-notes",
+                    "--note",
+                    "summaries/source.md",
+                    "--write-obsidian",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        vault = Path(cfg["obsidian"]["vault_path"])
+        assert (vault / "_Agent" / "Graph" / "semantic_edges.jsonl").exists()
+        assert (vault / "_Agent" / "Graph" / "knowledge_graph.json").exists()
+        assert list((vault / "00_Inbox" / "Link_Candidates").glob("*.md"))
+        content = source.read_text(encoding="utf-8")
+        assert "semantic_links:" in content
+        assert "## 관련 노트" in content
+
+    def test_review_links_writes_dashboard(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "review-links"])
+
+        assert result.exit_code == 0, result.output
+        review = Path(cfg["obsidian"]["vault_path"]) / "_Agent" / "Reviews" / "Link Review.md"
+        assert review.exists()
+        assert "Pending Link Candidates" in review.read_text(encoding="utf-8")
 
     def test_classify_notes_dry_run_does_not_require_api_keys(self, tmp_path):
         cfg = _make_config(tmp_path)
