@@ -150,6 +150,9 @@ class TestScanAdditional:
 
         result = CliRunner().invoke(main, ["--config", str(config_path), "scan"])
         assert result.exit_code == 0
+        assert "Settings:" in result.output
+        assert "imports_dir:" in result.output
+        assert "llm.provider" not in result.output
         assert "No recognized export files found" in result.output
 
     def test_detects_chatgpt_export(self, tmp_path):

@@ -296,6 +296,61 @@ def _classification_thresholds(classification_cfg: dict) -> dict:
     }
 
 
+def _print_run_settings(
+    ctx: click.Context,
+    command_name: str,
+    settings: dict[str, object],
+) -> None:
+    lines = [
+        "Settings:",
+        f"  command: {command_name}",
+        f"  config: {ctx.obj.get('config_path', 'config.yaml')}",
+    ]
+    for key, value in settings.items():
+        lines.append(f"  {key}: {value}")
+    click.echo("\n".join(lines))
+    click.echo()
+
+
+def _llm_settings(cfg: dict) -> dict[str, object]:
+    llm_cfg = _llm_config(cfg)
+    settings: dict[str, object] = {
+        "llm.provider": llm_cfg.get("provider", "(unset)"),
+        "llm.model": llm_cfg.get("model", "(unset)"),
+    }
+    for key in ("base_url", "temperature", "timeout_seconds", "max_output_tokens"):
+        if key in llm_cfg:
+            settings[f"llm.{key}"] = llm_cfg.get(key)
+    return settings
+
+
+def _classification_settings(classification_cfg: dict) -> dict[str, object]:
+    settings: dict[str, object] = {
+        "classification.axes": ", ".join(
+            axis.key for axis in axes_from_config(classification_cfg)
+        ),
+    }
+    thresholds = classification_cfg.get("thresholds")
+    if isinstance(thresholds, dict):
+        settings["classification.thresholds"] = ", ".join(
+            f"{key}={value}" for key, value in sorted(thresholds.items())
+        )
+    return settings
+
+
+def _classification_escalation_settings(classification_cfg: dict) -> dict[str, object]:
+    escalation = classification_cfg.get("escalation")
+    if not isinstance(escalation, dict):
+        return {}
+    return {
+        "classification.escalation": (
+            f"enabled={escalation.get('enabled')}, "
+            f"provider={escalation.get('provider', 'claude')}, "
+            f"model={escalation.get('model', '(unset)')}"
+        )
+    }
+
+
 @click.group()
 @click.option(
     "--config", "config_path", default="config.yaml", show_default=True,
@@ -309,6 +364,7 @@ def main(ctx: click.Context, config_path: str) -> None:
     cfg = _load_config(resolved_config_path)
     ctx.ensure_object(dict)
     ctx.obj["cfg"] = cfg
+    ctx.obj["config_path"] = str(resolved_config_path)
 
 
 @main.command(name="import")
@@ -320,6 +376,16 @@ def import_cmd(ctx: click.Context, dry_run: bool) -> None:
     imports_dir = Path(cfg["importer"]["imports_dir"])
     manifest_path = Path(cfg["importer"]["manifest_path"])
     raw_notes_dir = Path(cfg["obsidian"]["vault_path"]) / cfg["obsidian"]["raw_notes_dir"]
+    _print_run_settings(
+        ctx,
+        "import",
+        {
+            "dry_run": dry_run,
+            "imports_dir": imports_dir,
+            "manifest_path": manifest_path,
+            "raw_notes_dir": raw_notes_dir,
+        },
+    )
 
     if not imports_dir.exists():
         raise click.ClickException(f"Imports directory not found: {imports_dir}")
@@ -376,6 +442,19 @@ def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
         sensitive_keywords=privacy_cfg.get("sensitive_keywords", []) or []
     )
     skip_if_sensitive = bool(privacy_cfg.get("skip_if_sensitive", False))
+    _print_run_settings(
+        ctx,
+        "process",
+        {
+            "dry_run": dry_run,
+            "limit": limit if limit is not None else "(none)",
+            "raw_notes_dir": raw_notes_dir,
+            "summary_notes_dir": summary_notes_dir,
+            "needs_review_dir": needs_review_dir,
+            "privacy.skip_if_sensitive": skip_if_sensitive,
+            **_llm_settings(cfg),
+        },
+    )
 
     model = _llm_model_name(cfg)
     provider_name = _llm_provider_name(cfg)
@@ -566,6 +645,17 @@ def search(ctx: click.Context, query: str, max_results: int) -> None:
     search_cfg = cfg.get("search", {}) or {}
     allowed_dirs = search_cfg.get("allowed_dirs") or ["."]
     excluded_dirs = search_cfg.get("excluded_dirs") or []
+    _print_run_settings(
+        ctx,
+        "search",
+        {
+            "query": query,
+            "max_results": max_results,
+            "vault_path": vault_path,
+            "search.allowed_dirs": allowed_dirs,
+            "search.excluded_dirs": excluded_dirs,
+        },
+    )
 
     searcher = VaultSearch(vault_path, allowed_dirs=allowed_dirs, excluded_dirs=excluded_dirs)
     results = searcher.search(query, max_results=max_results)
@@ -602,6 +692,21 @@ def synthesize(ctx: click.Context, query: str, max_sources: int, save_note: bool
 
     synth_cfg = cfg.get("synthesize", {}) or {}
     syntheses_dir = vault_path / synth_cfg.get("syntheses_dir", "30_Resources/Syntheses")
+    _print_run_settings(
+        ctx,
+        "synthesize",
+        {
+            "query": query,
+            "dry_run": dry_run,
+            "save": save_note,
+            "max_sources": max_sources,
+            "vault_path": vault_path,
+            "search.allowed_dirs": allowed_dirs,
+            "search.excluded_dirs": excluded_dirs,
+            "syntheses_dir": syntheses_dir,
+            **_llm_settings(cfg),
+        },
+    )
 
     searcher = VaultSearch(vault_path, allowed_dirs=allowed_dirs, excluded_dirs=excluded_dirs)
     results = searcher.search(query, max_results=max_sources)
@@ -659,6 +764,18 @@ def generate_candidate(
     summary_notes_dir = vault_path / cfg["obsidian"]["summary_notes_dir"]
     candidates_cfg = cfg.get("permanent_candidates", {}) or {}
     candidates_dir = vault_path / candidates_cfg.get("candidates_dir", "40_Permanent/Candidates")
+    _print_run_settings(
+        ctx,
+        "generate-candidate",
+        {
+            "dry_run": dry_run,
+            "force": force,
+            "source": source_path if source_path is not None else "(summary_notes_dir)",
+            "summary_notes_dir": summary_notes_dir,
+            "candidates_dir": candidates_dir,
+            **_llm_settings(cfg),
+        },
+    )
 
     if source_path is not None:
         candidates = [source_path]
@@ -714,6 +831,21 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
     excluded_dirs = _required_list(classification_cfg, "excluded_dirs", "classification")
     classification_axes = axes_from_config(classification_cfg)
     thresholds = _classification_thresholds(classification_cfg)
+    _print_run_settings(
+        ctx,
+        "classify-notes",
+        {
+            "dry_run": dry_run,
+            "limit": limit if limit is not None else "(none)",
+            "target_dirs": target_dirs,
+            "excluded_dirs": excluded_dirs,
+            "classification_dir": classification_dir,
+            "category_candidates_dir": candidates_dir,
+            **_llm_settings(cfg),
+            **_classification_settings(classification_cfg),
+            **_classification_escalation_settings(classification_cfg),
+        },
+    )
 
     notes = candidate_summary_notes(
         vault_path,
@@ -865,6 +997,15 @@ def review_categories(ctx: click.Context) -> None:
     vault_path, classification_cfg, _, candidates_dir = _classification_paths(cfg)
     reviews_dir = vault_path / str(_required(classification_cfg, "reviews_dir", "classification"))
     review_path = reviews_dir / "Category Review.md"
+    _print_run_settings(
+        ctx,
+        "review-categories",
+        {
+            "category_candidates_dir": candidates_dir,
+            "review_path": review_path,
+            **_classification_settings(classification_cfg),
+        },
+    )
     out_path = write_category_review(
         vault_path,
         candidates_dir,
@@ -881,6 +1022,16 @@ def apply_feedback(ctx: click.Context, dry_run: bool) -> None:
     """Apply approve/reject/correct decisions from category candidate notes."""
     cfg = ctx.obj["cfg"]
     vault_path, classification_cfg, classification_dir, candidates_dir = _classification_paths(cfg)
+    _print_run_settings(
+        ctx,
+        "apply-feedback",
+        {
+            "dry_run": dry_run,
+            "classification_dir": classification_dir,
+            "category_candidates_dir": candidates_dir,
+            **_classification_settings(classification_cfg),
+        },
+    )
     catalog = build_domain_catalog(
         vault_path,
         axes=axes_from_config(classification_cfg),
@@ -909,6 +1060,16 @@ def review_policy(ctx: click.Context, dry_run: bool) -> None:
     """Ask Claude to review accumulated classification policy and feedback."""
     cfg = ctx.obj["cfg"]
     _, classification_cfg, classification_dir, _ = _classification_paths(cfg)
+    _print_run_settings(
+        ctx,
+        "review-policy",
+        {
+            "dry_run": dry_run,
+            "classification_dir": classification_dir,
+            **_classification_settings(classification_cfg),
+            **_classification_escalation_settings(classification_cfg),
+        },
+    )
     provider = _build_anthropic_provider(cfg)
     current_policy = {
         "thresholds": _classification_thresholds(classification_cfg),
@@ -934,6 +1095,14 @@ def apply_policy(ctx: click.Context, dry_run: bool) -> None:
     """Apply approved classification policy review notes."""
     cfg = ctx.obj["cfg"]
     _, _, classification_dir, _ = _classification_paths(cfg)
+    _print_run_settings(
+        ctx,
+        "apply-policy",
+        {
+            "dry_run": dry_run,
+            "classification_dir": classification_dir,
+        },
+    )
     actions = apply_classification_policy(classification_dir, dry_run=dry_run)
     if not actions:
         click.echo("No approved policy reviews to apply.")
@@ -950,6 +1119,13 @@ def scan(ctx: click.Context) -> None:
     """Scan the imports directory for recognized export files."""
     cfg = ctx.obj["cfg"]
     imports_dir = Path(cfg["importer"]["imports_dir"])
+    _print_run_settings(
+        ctx,
+        "scan",
+        {
+            "imports_dir": imports_dir,
+        },
+    )
 
     if not imports_dir.exists():
         raise click.ClickException(f"Imports directory not found: {imports_dir}")
