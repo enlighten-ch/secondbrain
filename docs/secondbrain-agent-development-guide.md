@@ -216,14 +216,14 @@ summary note의 frontmatter `title`은 본문 첫 H1과 동일한 제목을 기�
 30_Resources/AI_Chat_Summaries/
 ```
 
-기존 summary note에 `title`이 빠져 있으면 helper로 첫 번째 본문 줄/H1을 title에 채울 수 있다.
+기존 summary note의 `title`과 파일명을 H1 기준으로 맞추려면 helper를 사용한다.
 
 ```bash
 python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --dry-run
 python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries
 ```
 
-기본 동작은 기존 `title`도 H1 기준으로 덮어쓰는 것이다. 기존 title을 보존하고 누락된 title만 채우려면 `--preserve-existing`을 사용한다. skip되는 note는 `reason=...` 형태로 사유를 출력한다.
+기본 동작은 기존 `title`도 H1 기준으로 덮어쓰고 Markdown 파일명도 title로 변경하는 것이다. 파일명은 공백을 유지하고 파일 시스템에서 위험한 문자만 치환한다. frontmatter만 수정하려면 `--no-rename`, 기존 title을 보존하고 누락된 title만 채우려면 `--preserve-existing`을 사용한다. skip되는 note는 `reason=...`, 파일명 충돌은 `file-skip-reason=rename-target-exists` 형태로 사유를 출력한다.
 
 ### 5.3 Classify Notes
 

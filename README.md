@@ -178,14 +178,14 @@ For each unprocessed raw note:
 - **Bidirectional linking**: The raw note frontmatter is updated with `status: processed`, `summary_note`, `processed_at`, and `sensitivity`. The summary note links back to the raw note.
 - **Action items**: Action items extracted by the LLM are rendered as Markdown checkboxes in the summary note.
 
-To backfill existing notes that are missing frontmatter titles, use the helper:
+To backfill existing note titles and filenames from each note H1, use the helper:
 
 ```bash
 python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --dry-run
 python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries
 ```
 
-By default it overwrites existing `title` values from the first body line/H1. Add `--preserve-existing` only when you want to fill missing titles while keeping existing titles unchanged. Skipped notes print a `reason=...` value.
+By default it overwrites existing `title` values from the first body line/H1 and renames the Markdown file to the title, preserving spaces and only replacing filesystem-unsafe characters. Add `--no-rename` to update only frontmatter. Add `--preserve-existing` only when you want to fill missing titles while keeping existing titles unchanged. Skipped notes print `reason=...`; rename collisions print `file-skip-reason=rename-target-exists`.
 
 ### Scan for new exports
 
