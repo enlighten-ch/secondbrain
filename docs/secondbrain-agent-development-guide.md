@@ -1,0 +1,571 @@
+---
+type: development-report
+project: secondbrain-agent
+created: 2026-06-20
+status: current
+tags:
+  - secondbrain
+  - secondbrain-agent
+  - obsidian
+  - llm
+  - knowledge-graph
+---
+
+# Secondbrain Agent Development Report and Usage Guide
+
+## 1. 목적
+
+`secondbrain-agent`는 AI chat export와 Obsidian vault를 연결하는 자동화 도구이다.
+
+현재 목표는 다음과 같다.
+
+- ChatGPT/Claude/Codex/Ralph raw chat을 Obsidian raw note로 저장
+- raw note를 LLM으로 요약하여 summary note 생성
+- action item, tags, project, area, permanent candidate 정보를 추출
+- summary note를 기존 Project/Area note와 연결
+- 애매한 domain/category 판단은 Claude API로 escalation
+- 새 category는 바로 생성하지 않고 candidate note로 제안
+- 사용자의 approve/reject/correct feedback을 누적하여 분류 성능과 정책을 점진적으로 개선
+
+## 2. 전체 구조
+
+```text
+AI chat export
+  ↓
+secondbrain-agent import
+  ↓
+00_Inbox/AI_Chats/Raw/
+  ↓
+secondbrain-agent process
+  ↓
+30_Resources/AI_Chat_Summaries/
+  ↓
+secondbrain-agent classify-notes
+  ↓
+10_Projects / 20_Areas / Category Candidates
+  ↓
+Obsidian Knowledge Graph
+```
+
+역할 분리는 다음과 같다.
+
+```text
+secondbrain-agent
+= 파일 읽기/쓰기, config 관리, LLM 호출, catalog 생성, 링크 반영, feedback 기록
+
+Remote LLM
+= 빠른 요약 및 1차 분류
+
+Claude API
+= 애매한 domain 판단, category 후보 생성, classification policy review
+
+Obsidian
+= Markdown 저장소, review interface, Knowledge Graph 시각화
+
+Hermes
+= 향후 secondbrain-agent 명령을 반복 호출하는 운영자/스케줄러
+```
+
+## 3. Vault Directory Layout
+
+권장 Obsidian vault 구조:
+
+```text
+Obsidian/SecondBrain/
+  00_Inbox/
+    AI_Chats/
+      Raw/
+        ChatGPT/
+        Claude/
+        Codex/
+        Ralph/
+      Needs_Review/
+    Category_Candidates/
+
+  10_Projects/
+  20_Areas/
+
+  30_Resources/
+    AI_Chat_Summaries/
+    Syntheses/
+
+  40_Permanent/
+    Candidates/
+
+  _Agent/
+    Classification/
+      decisions.jsonl
+      feedback.jsonl
+      policy.yaml
+      Policy_Reviews/
+    Reviews/
+```
+
+Raw note는 source/audit 목적으로 유지한다. Knowledge Graph의 중심 노드는 summary, project, area, permanent candidate가 된다.
+
+Obsidian Graph View에서 raw note를 제외하려면 filter에 다음을 사용한다.
+
+```text
+-path:"00_Inbox/AI_Chats/Raw"
+```
+
+## 4. LLM Configuration Policy
+
+런타임 설정은 `config.yaml`로 통일한다.
+
+`.env`에는 secret만 둔다.
+
+```bash
+OPENAI_API_KEY=...
+REMOTE_LLM_API_KEY=...
+ANTHROPIC_API_KEY=...
+```
+
+endpoint, model, timeout, max token 같은 runtime 설정은 `config.yaml`에 둔다.
+
+```yaml
+llm:
+  provider: "openai_compatible"
+  base_url: "http://127.0.0.1:11435/v1"
+  model: "mistral-small3.2:24b"
+  temperature: 0.2
+  timeout_seconds: 300
+  max_output_tokens: 2048
+  context_length: 65536
+```
+
+`provider: openai_compatible`의 의미:
+
+```text
+Official OpenAI API를 사용한다는 뜻이 아니다.
+OpenAI-compatible /v1/chat/completions protocol로 호출 가능한 서버를 뜻한다.
+예: remote Ollama over SSH tunnel, vLLM, LM Studio, llama.cpp server.
+```
+
+현재 권장 연결:
+
+```text
+secondbrain-agent
+  ↓ http://127.0.0.1:11435/v1
+SSH tunnel
+  ↓
+remote Ollama server
+```
+
+## 5. 주요 Commands
+
+### 5.1 Import
+
+AI export JSON 파일을 raw Obsidian note로 변환한다.
+
+```bash
+secondbrain-agent scan
+secondbrain-agent import --dry-run
+secondbrain-agent import
+```
+
+결과:
+
+```text
+00_Inbox/AI_Chats/Raw/
+```
+
+raw note frontmatter 예:
+
+```yaml
+---
+type: ai-chat-raw
+source: ChatGPT
+source_id: chatgpt_xxx
+title: Example Conversation
+status: unprocessed
+summary_note:
+sensitivity: unknown
+tags:
+  - ai-chat
+  - raw
+---
+```
+
+### 5.2 Process
+
+unprocessed raw note를 요약한다.
+
+```bash
+secondbrain-agent process --limit 5 --dry-run
+secondbrain-agent process --limit 5
+```
+
+동작:
+
+1. `type: ai-chat-raw`, `status: unprocessed` raw note 탐색
+2. privacy/sensitivity 검사
+3. remote LLM 호출
+4. summary 생성
+5. action item 추출
+6. 기본 classification metadata 생성
+7. summary note 저장
+8. raw note에 `status: processed`, `summary_note` 기록
+
+결과:
+
+```text
+30_Resources/AI_Chat_Summaries/
+```
+
+### 5.3 Classify Notes
+
+summary note를 Project/Area와 연결한다.
+
+```bash
+secondbrain-agent classify-notes --limit 20 --dry-run
+secondbrain-agent classify-notes --limit 20
+```
+
+초기 정책:
+
+```text
+remote LLM confidence >= 0.82
+→ 기존 Project/Area 자동 링크
+
+0.45 <= remote confidence < 0.82
+→ Claude API escalation
+
+Claude도 기존 domain과 high confidence 매칭
+→ 자동 링크
+
+Claude가 새 domain 필요 판단
+→ 공식 생성하지 않고 category candidate note 생성
+
+둘 다 애매함
+→ classification_status: needs_review
+```
+
+summary note에 추가되는 metadata 예:
+
+```yaml
+project_links:
+  - "[[10_Projects/secondbrain]]"
+area_links:
+  - "[[20_Areas/Knowledge Management]]"
+classification_status: linked
+classification_method: claude_escalated
+classification_confidence: 0.91
+```
+
+본문에는 `## 프로젝트 연결` section이 갱신된다.
+
+### 5.4 Review Categories
+
+Claude가 제안한 새 category candidate를 Obsidian에서 검토하기 쉽게 dashboard를 만든다.
+
+```bash
+secondbrain-agent review-categories
+```
+
+결과:
+
+```text
+_Agent/Reviews/Category Review.md
+```
+
+candidate note 위치:
+
+```text
+00_Inbox/Category_Candidates/
+```
+
+candidate note 예:
+
+```yaml
+---
+type: category_candidate
+status: pending
+decision: pending
+candidate_kind: project
+proposed_title: Remote LLM Infrastructure
+target_dir: 10_Projects
+confidence: 0.86
+proposed_by: claude_category_proposal
+related_notes:
+  - "[[30_Resources/AI_Chat_Summaries/SSH Tunnel Summary]]"
+user_feedback:
+corrected_title:
+corrected_kind:
+---
+```
+
+### 5.5 Apply Feedback
+
+사용자는 Obsidian에서 candidate note의 `decision`만 수정하면 된다.
+
+승인:
+
+```yaml
+decision: approve
+```
+
+거절:
+
+```yaml
+decision: reject
+user_feedback: "별도 project가 아니라 secondbrain 구현 세부사항임."
+```
+
+수정:
+
+```yaml
+decision: correct
+corrected_title: secondbrain
+corrected_kind: project
+user_feedback: "secondbrain 하위 구현 주제로 분류."
+```
+
+적용:
+
+```bash
+secondbrain-agent apply-feedback --dry-run
+secondbrain-agent apply-feedback
+```
+
+동작:
+
+- `approve`: Project/Area note 생성 또는 기존 note 연결
+- `reject`: candidate를 rejected 처리하고 feedback 기록
+- `correct`: 사용자가 지정한 category로 관련 note 연결
+- feedback은 `_Agent/Classification/feedback.jsonl`에 저장
+
+### 5.6 Review Policy
+
+Claude가 accumulated decision/feedback history를 보고 classification policy 개선안을 만든다.
+
+```bash
+secondbrain-agent review-policy
+```
+
+결과:
+
+```text
+_Agent/Classification/Policy_Reviews/
+```
+
+policy review note에서 사용자가 승인:
+
+```yaml
+policy_decision: approve
+```
+
+적용:
+
+```bash
+secondbrain-agent apply-policy
+```
+
+결과:
+
+```text
+_Agent/Classification/policy.yaml
+```
+
+## 6. Classification Feedback Loop
+
+분류 성능은 다음 loop로 개선된다.
+
+```text
+classify-notes
+  ↓
+auto link / candidate / needs_review
+  ↓
+user approve/reject/correct
+  ↓
+apply-feedback
+  ↓
+feedback.jsonl 누적
+  ↓
+다음 Claude 호출 context에 반영
+  ↓
+review-policy
+  ↓
+policy.yaml 개선
+```
+
+Claude에게 전달되는 context:
+
+- 현재 summary note
+- 기존 Project/Area catalog
+- domain metadata
+- 최근 accepted/rejected/corrected examples
+- 현재 policy threshold
+- 사용자 feedback history
+
+## 7. Hermes Skill Integration
+
+향후 Hermes는 `secondbrain-agent` 명령을 skill로 반복 호출할 수 있다.
+
+권장 skill 후보:
+
+```text
+secondbrain_process_inbox
+→ secondbrain-agent process --limit 20
+
+secondbrain_classify_notes
+→ secondbrain-agent classify-notes --limit 20
+
+secondbrain_review_categories
+→ secondbrain-agent review-categories
+
+secondbrain_apply_feedback
+→ secondbrain-agent apply-feedback
+
+secondbrain_review_policy
+→ secondbrain-agent review-policy
+
+secondbrain_apply_policy
+→ secondbrain-agent apply-policy
+```
+
+운영 주기 예:
+
+```text
+Daily:
+- scan/import
+- process
+- classify-notes
+
+Weekly:
+- review-categories
+- review-policy
+
+Manual approval:
+- user edits candidate/policy notes in Obsidian
+- Hermes calls apply-feedback/apply-policy
+```
+
+중요 조건:
+
+- 명령은 idempotent해야 한다.
+- 이미 처리된 raw note는 다시 처리하지 않는다.
+- 이미 생성된 summary/candidate/policy는 중복 생성하지 않는다.
+- 사용자가 승인한 feedback만 공식 구조에 반영한다.
+
+## 8. Current Implementation Summary
+
+현재 구현된 주요 파일:
+
+```text
+src/secondbrain_agent/cli.py
+  CLI commands and config loading
+
+src/secondbrain_agent/llm.py
+  OpenAI, OpenAI-compatible, Ollama, Anthropic provider abstraction
+
+src/secondbrain_agent/domain_linking.py
+  Project/Area catalog, classification, wikilink writing,
+  category candidate workflow, feedback application, policy review
+
+src/secondbrain_agent/summarizer.py
+  summary note rendering and writing
+
+src/secondbrain_agent/raw_notes.py
+  unprocessed raw note discovery
+
+src/secondbrain_agent/obsidian_writer.py
+  raw note writing and frontmatter update
+```
+
+최근 구현된 기능:
+
+- remote OpenAI-compatible LLM provider
+- SSH tunnel based remote LLM config
+- Claude API provider
+- Project/Area catalog scan
+- summary note KG linking
+- category candidate review loop
+- user feedback apply loop
+- Claude policy review loop
+- runtime config centralization in `config.yaml`
+- `.env` secrets-only policy
+
+## 9. Recommended End-to-End Workflow
+
+일상 사용 절차:
+
+```bash
+# 1. export 파일 확인
+secondbrain-agent scan
+
+# 2. raw note import
+secondbrain-agent import --dry-run
+secondbrain-agent import
+
+# 3. raw note 요약
+secondbrain-agent process --limit 5 --dry-run
+secondbrain-agent process --limit 5
+
+# 4. summary note를 Project/Area와 연결
+secondbrain-agent classify-notes --limit 20 --dry-run
+secondbrain-agent classify-notes --limit 20
+
+# 5. category 후보 dashboard 생성
+secondbrain-agent review-categories
+```
+
+Obsidian에서:
+
+1. `Category Review.md` 확인
+2. candidate note의 `decision` 수정
+3. 필요한 경우 `user_feedback`, `corrected_title`, `corrected_kind` 작성
+
+그 후:
+
+```bash
+secondbrain-agent apply-feedback --dry-run
+secondbrain-agent apply-feedback
+```
+
+주기적으로:
+
+```bash
+secondbrain-agent review-policy
+```
+
+Obsidian에서 policy review note를 확인하고:
+
+```yaml
+policy_decision: approve
+```
+
+적용:
+
+```bash
+secondbrain-agent apply-policy
+```
+
+## 10. Operational Checklist
+
+초기 설정:
+
+- [ ] `config.yaml`의 `obsidian.vault_path` 확인
+- [ ] `config.yaml`의 `llm.base_url` 확인
+- [ ] SSH tunnel 실행 여부 확인
+- [ ] `.env`에 필요한 API key만 설정
+- [ ] `ANTHROPIC_API_KEY`는 코드/config에 저장하지 않기
+
+실행 전:
+
+- [ ] `secondbrain-agent scan`
+- [ ] `secondbrain-agent process --dry-run`
+- [ ] `secondbrain-agent classify-notes --dry-run`
+
+Obsidian Graph:
+
+- [ ] raw note는 graph filter에서 제외
+- [ ] summary note와 Project/Area link 중심으로 KG 확인
+- [ ] candidate는 승인 전까지 공식 Project/Area로 보지 않기
+
+보안:
+
+- [ ] API key는 `.env` 또는 shell env에만 저장
+- [ ] 대화나 commit에 노출된 key는 재발급
+- [ ] sensitive raw chat은 Needs_Review로 보냄
+

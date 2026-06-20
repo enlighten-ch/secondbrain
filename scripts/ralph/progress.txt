@@ -467,3 +467,18 @@ Started: Sun May 31 10:44:01 PM KST 2026
   - Keep runtime behavior in `config.yaml`; keep `.env` for secrets only
   - Provider implementation constants should be protocol endpoints only, not user-tunable defaults
 ---
+
+## 2026-06-20 - S029
+- Added an Obsidian-ready development report and usage guide:
+  - New file: `docs/secondbrain-agent-development-guide.md`
+  - Covers architecture, vault layout, LLM config policy, import/process/classify/review/apply commands, category feedback loop, policy review loop, Hermes skill integration, and operational checklist
+- Clarified provider comments in `config.example.yaml`:
+  - `openai_compatible` now explicitly means OpenAI-compatible `/v1/chat/completions` protocol, not official OpenAI API
+  - Examples mention remote Ollama through SSH tunnel, vLLM, LM Studio, and llama.cpp server
+- Validation:
+  - Checked `config.example.yaml` and local `config.yaml` parse as YAML
+  - Searched docs/config/source/tests for accidental real API key leakage; only placeholders and test fixtures were present
+- **Learnings for future iterations:**
+  - Keep README as command reference, and maintain a separate Obsidian-friendly report for project state and operating workflow
+  - Provider naming should emphasize protocol, while comments describe deployment topology separately
+---

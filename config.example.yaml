@@ -16,8 +16,12 @@ importer:
   manifest_path: "./imports/.manifest.json"
 
 llm:
-  # Provider to use: "remote" for OpenAI-compatible remote servers,
-  # "ollama" for Ollama /api/generate, or "openai" for OpenAI API.
+  # Provider protocol:
+  # - "openai_compatible": any server exposing an OpenAI-compatible
+  #   /v1/chat/completions API. This can be a remote Ollama server through
+  #   an SSH tunnel, vLLM, LM Studio, llama.cpp server, etc.
+  # - "ollama": Ollama native /api/generate API
+  # - "openai": official OpenAI API
   provider: "openai_compatible"
   # Remote OpenAI-compatible server URL.
   # SSH tunnel setup should expose remote Ollama as local 127.0.0.1:11435.
