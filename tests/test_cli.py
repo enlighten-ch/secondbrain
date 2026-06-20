@@ -10,7 +10,13 @@ from unittest.mock import MagicMock, patch
 import yaml
 from click.testing import CliRunner
 
-from secondbrain_agent.cli import _build_llm_provider, _llm_model_name, main
+from secondbrain_agent.cli import (
+    _build_llm_provider,
+    _classification_reason,
+    _llm_model_name,
+    main,
+)
+from secondbrain_agent.domain_linking import CategoryProposal, DomainMatch, LinkDecision
 from secondbrain_agent.llm import OpenAICompatibleProvider
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -158,6 +164,24 @@ class TestScanAdditional:
 
 
 class TestClassificationCommands:
+    def test_classification_reason_includes_decision_context(self):
+        decision = LinkDecision(
+            status="candidate",
+            method="claude_category_proposal",
+            confidence=0.91,
+            matches=[DomainMatch("project", "secondbrain", 0.88)],
+            new_categories=[CategoryProposal("area", "Knowledge Systems", 0.91)],
+            rationale="Existing areas were insufficient, so a new area candidate is recommended.",
+        )
+
+        reason = _classification_reason(decision)
+
+        assert "method=claude_category_proposal" in reason
+        assert "confidence=0.91" in reason
+        assert "matches=project:secondbrain 0.88" in reason
+        assert "new=area:Knowledge Systems 0.91" in reason
+        assert "reason=Existing areas were insufficient" in reason
+
     def test_classify_notes_dry_run_does_not_require_api_keys(self, tmp_path):
         cfg = _make_config(tmp_path)
         cfg["classification"] = {

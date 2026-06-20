@@ -554,3 +554,20 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Category review files must expose every configured axis independently; single-kind candidate metadata collapses the model back into mutually exclusive buckets
 ---
+
+## 2026-06-20 - S034
+- Clarified classification acceptance behavior:
+  - Confirmed high-confidence existing-domain matches are automatically accepted as `linked`
+  - Remote auto-link requires confident matches across all available configured axes
+  - Claude escalation can also auto-link when it reaches the configured high-confidence threshold across axes
+  - Strong new-category proposals remain `candidate` notes for user approval instead of being created directly
+- Improved `classify-notes` terminal output:
+  - `[link]`, `[candidate]`, and `[needs review]` lines now include method, confidence, matched domains, new category proposals, and a short rationale
+  - This makes it visible why a note ended up linked, candidate, or needs_review without opening the decision log first
+- Added regression coverage for classification reason formatting.
+- Tests run:
+  - `pytest tests/test_cli.py::TestClassificationCommands` — 4 passed
+  - `pytest` — 557 passed
+- **Learnings for future iterations:**
+  - Classification automation needs compact terminal explanations because status labels alone are not enough for operator trust
+---

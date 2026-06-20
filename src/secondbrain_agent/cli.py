@@ -770,6 +770,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
             **thresholds,
         )
         rel = note_path.relative_to(vault_path)
+        reason = _classification_reason(decision)
         if decision.status == "linked":
             links = apply_link_decision(
                 note_path,
@@ -779,7 +780,10 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                 dry_run=dry_run,
             )
             linked += 1
-            click.echo(f"  [link] {rel} → {', '.join(links) if links else '(none)'}")
+            click.echo(
+                f"  [link] {rel} → {', '.join(links) if links else '(none)'} "
+                f"({reason})"
+            )
         elif decision.status == "candidate":
             paths = write_category_candidates(
                 vault_path,
@@ -799,7 +803,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                 )
             candidates += 1
             names = ", ".join(p.name for p in paths) if paths else "(none)"
-            click.echo(f"  [candidate] {rel} → {names}")
+            click.echo(f"  [candidate] {rel} → {names} ({reason})")
         else:
             if not dry_run:
                 apply_link_decision(
@@ -810,7 +814,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                     dry_run=False,
                 )
             review += 1
-            click.echo(f"  [needs review] {rel} ({decision.confidence:.2f})")
+            click.echo(f"  [needs review] {rel} ({reason})")
 
         if not dry_run:
             write_decision_log(
@@ -831,6 +835,26 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
         f"\nDone: {len(notes)} {verb}; "
         f"{linked} linked, {candidates} candidate, {review} needs_review."
     )
+
+
+def _classification_reason(decision) -> str:
+    parts = [f"method={decision.method}", f"confidence={decision.confidence:.2f}"]
+    if decision.matches:
+        matches = ", ".join(
+            f"{match.kind}:{match.title} {match.confidence:.2f}"
+            for match in decision.matches
+        )
+        parts.append(f"matches={matches}")
+    if decision.new_categories:
+        candidates = ", ".join(
+            f"{proposal.kind}:{proposal.title} {proposal.confidence:.2f}"
+            for proposal in decision.new_categories
+        )
+        parts.append(f"new={candidates}")
+    if decision.rationale:
+        rationale = " ".join(str(decision.rationale).split())
+        parts.append(f"reason={rationale[:160]}")
+    return "; ".join(parts)
 
 
 @main.command(name="review-categories")
