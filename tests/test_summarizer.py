@@ -108,25 +108,51 @@ class TestLLMProviderInterface:
 
 class TestOpenAIProvider:
     def test_instantiation(self):
-        provider = OpenAIProvider(api_key="sk-test", model="gpt-4o-mini")
+        provider = OpenAIProvider(
+            api_key="sk-test",
+            model="gpt-4o-mini",
+            max_output_tokens=1024,
+        )
         assert isinstance(provider, LLMProvider)
 
-    def test_default_model(self):
-        provider = OpenAIProvider(api_key="sk-test")
+    def test_model_is_explicit(self):
+        provider = OpenAIProvider(
+            api_key="sk-test",
+            model="gpt-4o-mini",
+            max_output_tokens=1024,
+        )
         assert provider._model == "gpt-4o-mini"
 
     def test_client_starts_uninitialized(self):
-        provider = OpenAIProvider(api_key="sk-test")
+        provider = OpenAIProvider(
+            api_key="sk-test",
+            model="gpt-4o-mini",
+            max_output_tokens=1024,
+        )
         assert provider._client is None
 
 
 class TestOllamaProvider:
     def test_instantiation(self):
-        provider = OllamaProvider(model="exaone3.5:7.8b")
+        provider = OllamaProvider(
+            model="exaone3.5:7.8b",
+            base_url="http://localhost:11434",
+            temperature=0.2,
+            num_ctx=4096,
+            timeout_seconds=300,
+            max_output_tokens=1024,
+        )
         assert isinstance(provider, LLMProvider)
 
-    def test_defaults_to_exaone_model(self):
-        provider = OllamaProvider()
+    def test_model_is_explicit(self):
+        provider = OllamaProvider(
+            model="exaone3.5:7.8b",
+            base_url="http://localhost:11434",
+            temperature=0.2,
+            num_ctx=4096,
+            timeout_seconds=300,
+            max_output_tokens=1024,
+        )
         assert provider._model == "exaone3.5:7.8b"
 
     def test_complete_posts_to_generate_endpoint(self, monkeypatch):
@@ -173,6 +199,10 @@ class TestOpenAICompatibleProvider:
         provider = OpenAICompatibleProvider(
             model="remote-model",
             base_url="http://llm.example.com/v1",
+            api_key=None,
+            temperature=0.2,
+            timeout_seconds=300,
+            max_output_tokens=1024,
         )
         assert isinstance(provider, LLMProvider)
 

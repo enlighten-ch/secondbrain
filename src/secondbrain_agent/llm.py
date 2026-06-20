@@ -10,15 +10,7 @@ import json
 from urllib import request
 
 
-DEFAULT_PROVIDER = "ollama"
-DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
-DEFAULT_OLLAMA_MODEL = "exaone3.5:7.8b"
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
-DEFAULT_REMOTE_BASE_URL = "http://localhost:8000/v1"
-DEFAULT_REMOTE_MODEL = "exaone3.5:7.8b"
-DEFAULT_ANTHROPIC_MODEL = "claude-3-5-sonnet-latest"
-DEFAULT_MAX_OUTPUT_TOKENS = 1024
-DEFAULT_TIMEOUT_SECONDS = 300
+ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
 
 
 class LLMProvider(ABC):
@@ -33,8 +25,8 @@ class OpenAIProvider(LLMProvider):
     def __init__(
         self,
         api_key: str,
-        model: str = DEFAULT_OPENAI_MODEL,
-        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+        model: str,
+        max_output_tokens: int,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -58,12 +50,12 @@ class OpenAICompatibleProvider(LLMProvider):
 
     def __init__(
         self,
-        model: str = DEFAULT_REMOTE_MODEL,
-        base_url: str = DEFAULT_REMOTE_BASE_URL,
-        api_key: str | None = None,
-        temperature: float | None = None,
-        timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
-        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+        model: str,
+        base_url: str,
+        api_key: str | None,
+        temperature: float | None,
+        timeout_seconds: int,
+        max_output_tokens: int,
     ) -> None:
         self._model = model
         self._base_url = base_url.rstrip("/")
@@ -106,9 +98,9 @@ class AnthropicProvider(LLMProvider):
     def __init__(
         self,
         api_key: str,
-        model: str = DEFAULT_ANTHROPIC_MODEL,
-        timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
-        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+        model: str,
+        timeout_seconds: int,
+        max_output_tokens: int,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -123,7 +115,7 @@ class AnthropicProvider(LLMProvider):
         }
         body = json.dumps(payload).encode("utf-8")
         req = request.Request(
-            "https://api.anthropic.com/v1/messages",
+            ANTHROPIC_MESSAGES_URL,
             data=body,
             headers={
                 "Content-Type": "application/json",
@@ -148,12 +140,12 @@ class OllamaProvider(LLMProvider):
 
     def __init__(
         self,
-        model: str = DEFAULT_OLLAMA_MODEL,
-        base_url: str = DEFAULT_OLLAMA_BASE_URL,
-        temperature: float = 0.2,
-        num_ctx: int = 4096,
-        timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
-        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+        model: str,
+        base_url: str,
+        temperature: float,
+        num_ctx: int,
+        timeout_seconds: int,
+        max_output_tokens: int,
     ) -> None:
         self._model = model
         self._base_url = base_url.rstrip("/")

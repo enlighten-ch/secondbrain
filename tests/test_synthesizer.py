@@ -270,7 +270,7 @@ class TestSynthesizeCLI:
                 "imports_dir": str(tmp_path / "imports"),
                 "manifest_path": str(tmp_path / ".manifest.json"),
             },
-            "llm": {"provider": "openai", "model": "gpt-4o-mini"},
+            "llm": {"provider": "openai", "model": "gpt-4o-mini", "max_output_tokens": 1024},
             "search": {"allowed_dirs": allowed, "excluded_dirs": []},
             "synthesize": {"syntheses_dir": "30_Resources/Syntheses"},
         }

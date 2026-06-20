@@ -34,6 +34,7 @@ def _make_config(tmp_path: Path) -> dict:
         "llm": {
             "provider": "openai",
             "model": "gpt-4o-mini",
+            "max_output_tokens": 1024,
         },
     }
 
@@ -164,6 +165,22 @@ class TestClassificationCommands:
             "project_dirs": ["projects"],
             "area_dirs": ["areas"],
             "excluded_dirs": [],
+            "thresholds": {
+                "remote_auto_link": 0.82,
+                "remote_escalate_min": 0.45,
+                "claude_auto_link": 0.86,
+                "claude_candidate": 0.75,
+            },
+            "escalation": {
+                "enabled": True,
+                "model": "claude-3-5-sonnet-latest",
+                "timeout_seconds": 300,
+                "max_output_tokens": 2048,
+                "max_feedback_examples": 20,
+            },
+            "category_candidates_dir": "candidates",
+            "classification_dir": "_Agent/Classification",
+            "reviews_dir": "reviews",
         }
         vault = Path(cfg["obsidian"]["vault_path"])
         (vault / "summaries").mkdir()
@@ -193,6 +210,7 @@ class TestClassificationCommands:
         cfg["classification"] = {
             "category_candidates_dir": "candidates",
             "reviews_dir": "reviews",
+            "classification_dir": "_Agent/Classification",
         }
         vault = Path(cfg["obsidian"]["vault_path"])
         candidate = vault / "candidates" / "New Domain.md"
@@ -219,7 +237,10 @@ class TestClassificationCommands:
 
     def test_apply_policy_dry_run_reports_approved_review(self, tmp_path):
         cfg = _make_config(tmp_path)
-        cfg["classification"] = {"classification_dir": "_Agent/Classification"}
+        cfg["classification"] = {
+            "classification_dir": "_Agent/Classification",
+            "category_candidates_dir": "candidates",
+        }
         vault = Path(cfg["obsidian"]["vault_path"])
         review = vault / "_Agent" / "Classification" / "Policy_Reviews" / "review.md"
         review.parent.mkdir(parents=True)
@@ -311,18 +332,32 @@ class TestRemoteLLMConfig:
         assert provider._timeout_seconds == 120
         assert provider._max_output_tokens == 512
 
-    def test_remote_provider_can_read_base_url_and_model_from_env(self, monkeypatch):
-        monkeypatch.setenv("REMOTE_LLM_BASE_URL", "http://env-llm.example.com/v1")
-        monkeypatch.setenv("REMOTE_LLM_MODEL", "env-model")
+    def test_remote_provider_requires_model_and_base_url_in_config(self):
+        try:
+            _build_llm_provider({"llm": {"provider": "remote", "max_output_tokens": 512}})
+        except Exception as exc:
+            assert "llm.model" in str(exc)
+        else:
+            raise AssertionError("Expected missing config value error")
 
-        provider = _build_llm_provider({"llm": {"provider": "remote"}})
+    def test_remote_provider_requires_base_url_after_model_in_config(self):
+        try:
+            _build_llm_provider(
+                {
+                    "llm": {
+                        "provider": "remote",
+                        "model": "remote-model",
+                        "max_output_tokens": 512,
+                    }
+                }
+            )
+        except Exception as exc:
+            assert "llm.base_url" in str(exc)
+        else:
+            raise AssertionError("Expected missing config value error")
 
-        assert isinstance(provider, OpenAICompatibleProvider)
-        assert provider._base_url == "http://env-llm.example.com/v1"
-        assert provider._model == "env-model"
-
-    def test_remote_model_name_uses_remote_model_default(self):
-        assert _llm_model_name({"llm": {"provider": "remote"}}) == "exaone3.5:7.8b"
+    def test_remote_model_name_reads_config_only(self):
+        assert _llm_model_name({"llm": {"provider": "remote", "model": "configured-model"}}) == "configured-model"
 
     def test_missing_config_file(self, tmp_path):
         result = CliRunner().invoke(main, ["--config", str(tmp_path / "missing.yaml"), "scan"])

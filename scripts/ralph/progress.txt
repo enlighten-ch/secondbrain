@@ -441,3 +441,29 @@ Started: Sun May 31 10:44:01 PM KST 2026
   - Claude should propose category candidates and policy changes, while secondbrain-agent controls idempotent file application
   - Feedback and policy changes should stay as Obsidian-visible review artifacts before being applied
 ---
+
+## 2026-06-20 - S028
+- Centralized runtime LLM configuration around `config.yaml`:
+  - Removed `DEFAULT_PROVIDER`, provider default model names, default base URLs, and default token/timeout constants from `llm.py`
+  - Provider classes now require explicit model/base_url/token/timeout values from the CLI layer
+  - CLI now raises a clear `Missing required config value` error instead of silently falling back to hardcoded LLM defaults
+  - Removed `REMOTE_LLM_BASE_URL`, `REMOTE_LLM_MODEL`, and `ANTHROPIC_MODEL` fallback behavior; model and endpoint settings live in `config.yaml`
+  - Kept only secrets in environment variables: `OPENAI_API_KEY`, `REMOTE_LLM_API_KEY`, and `ANTHROPIC_API_KEY`
+- Tightened classification config handling:
+  - `classification.thresholds`, `target_dirs`, `project_dirs`, `area_dirs`, `excluded_dirs`, candidate dir, classification dir, and review dir are read from `config.yaml`
+  - Claude escalation model/timeout/max output settings are read from `classification.escalation`
+- Updated docs and examples:
+  - `.env.example` now documents only secret env vars for remote/Claude
+  - `config.example.yaml` no longer advertises model/base_url env overrides
+  - `README.md` describes config.yaml as the source of endpoint/model/runtime settings
+- Updated tests to match explicit config behavior:
+  - Provider tests now pass explicit model/base_url/runtime settings
+  - CLI tests verify missing config values fail instead of reading remote model/base URL from env
+- Tests run:
+  - `pytest tests/test_summarizer.py tests/test_cli.py` — 113 passed
+  - `pytest tests/test_report.py tests/test_permanent_candidate.py tests/test_synthesizer.py tests/test_skill_registry.py` — 157 passed
+  - `pytest` — 552 passed
+- **Learnings for future iterations:**
+  - Keep runtime behavior in `config.yaml`; keep `.env` for secrets only
+  - Provider implementation constants should be protocol endpoints only, not user-tunable defaults
+---

@@ -19,10 +19,10 @@ llm:
   # Provider to use: "remote" for OpenAI-compatible remote servers,
   # "ollama" for Ollama /api/generate, or "openai" for OpenAI API.
   provider: "openai_compatible"
-  # Remote OpenAI-compatible server URL. Can also be set via REMOTE_LLM_BASE_URL.
+  # Remote OpenAI-compatible server URL.
   # SSH tunnel setup should expose remote Ollama as local 127.0.0.1:11435.
   base_url: "http://127.0.0.1:11435/v1"
-  # Remote model name. Can also be set via REMOTE_LLM_MODEL.
+  # Remote model name.
   model: "mistral-small3.2:24b"
   # Sampling temperature for compatible endpoints that support it.
   temperature: 0.2
@@ -106,7 +106,6 @@ classification:
   escalation:
     enabled: true
     provider: "claude"
-    # Read from ANTHROPIC_MODEL when omitted.
     model: "claude-3-5-sonnet-latest"
     timeout_seconds: 300
     max_output_tokens: 2048

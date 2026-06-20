@@ -49,7 +49,7 @@ For the SSH tunnel setup documented in Obsidian under `10_Projects/secondbrain/s
 http://127.0.0.1:11435/v1
 ```
 
-Set `llm.base_url` directly or export `REMOTE_LLM_BASE_URL`. If the endpoint requires a token, set `REMOTE_LLM_API_KEY` in `.env` or the shell environment.
+Set endpoint, model, timeout, and token limits in `config.yaml`. If the endpoint requires a token, set only `REMOTE_LLM_API_KEY` in `.env` or the shell environment.
 
 Example remote LLM config:
 
@@ -63,19 +63,16 @@ llm:
   max_output_tokens: 2048
 ```
 
-Environment alternative:
+Secret environment variable:
 
 ```bash
-export REMOTE_LLM_BASE_URL="http://127.0.0.1:11435/v1"
-export REMOTE_LLM_MODEL="mistral-small3.2:24b"
 export REMOTE_LLM_API_KEY="..."  # only if required by the server
 ```
 
-For Claude escalation and policy review, set the Anthropic key only in `.env` or the shell environment:
+For Claude escalation and policy review, set the Anthropic key only in `.env` or the shell environment. Configure the Claude model in `classification.escalation.model` in `config.yaml`.
 
 ```bash
 export ANTHROPIC_API_KEY="..."
-export ANTHROPIC_MODEL="claude-3-5-sonnet-latest"
 ```
 
 ---
@@ -204,11 +201,10 @@ Claude proposes new domain      -> write category candidate
 still ambiguous                 -> classification_status: needs_review
 ```
 
-Claude API keys must be provided through environment variables, not committed config:
+Claude API keys must be provided through environment variables, not committed config. Claude model and timeout settings stay in `config.yaml`.
 
 ```bash
 export ANTHROPIC_API_KEY="..."
-export ANTHROPIC_MODEL="claude-3-5-sonnet-latest"
 ```
 
 ### Classify summary notes

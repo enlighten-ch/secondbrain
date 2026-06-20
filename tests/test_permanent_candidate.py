@@ -336,7 +336,7 @@ class TestGenerateCandidateCLI:
                 "imports_dir": str(tmp_path / "imports"),
                 "manifest_path": str(tmp_path / ".manifest.json"),
             },
-            "llm": {"provider": "openai", "model": "gpt-4o-mini"},
+            "llm": {"provider": "openai", "model": "gpt-4o-mini", "max_output_tokens": 1024},
             "permanent_candidates": {"candidates_dir": "40_Permanent/Candidates"},
         }
 

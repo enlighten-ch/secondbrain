@@ -252,7 +252,7 @@ def _make_config(tmp_path: Path, vault: Path) -> Path:
             "imports_dir": str(imports),
             "manifest_path": str(imports / ".manifest.json"),
         },
-        "llm": {"provider": "openai", "model": "gpt-4o-mini"},
+        "llm": {"provider": "openai", "model": "gpt-4o-mini", "max_output_tokens": 1024},
         "privacy": {"skip_if_sensitive": False, "sensitive_keywords": []},
         "agent": {"agent_dir": "_Agent"},
         "logs": {"logs_dir": str(logs_dir)},
@@ -404,7 +404,7 @@ class TestCLIProcessReport:
                 "imports_dir": str(imports_dir),
                 "manifest_path": str(imports_dir / ".manifest.json"),
             },
-            "llm": {"provider": "openai", "model": "gpt-4o-mini"},
+            "llm": {"provider": "openai", "model": "gpt-4o-mini", "max_output_tokens": 1024},
             "privacy": {"skip_if_sensitive": False, "sensitive_keywords": []},
             "agent": {"agent_dir": "_Agent"},
         }

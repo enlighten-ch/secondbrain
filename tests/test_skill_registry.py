@@ -405,7 +405,7 @@ class TestProcessSkillReference:
                 "imports_dir": str(imports_dir),
                 "manifest_path": str(imports_dir / ".manifest.json"),
             },
-            "llm": {"provider": "openai", "model": "gpt-4o-mini"},
+            "llm": {"provider": "openai", "model": "gpt-4o-mini", "max_output_tokens": 1024},
         }
         config_path = tmp_path / "config.yaml"
         config_path.write_text(yaml.dump(cfg), encoding="utf-8")

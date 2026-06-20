@@ -18,15 +18,6 @@ from secondbrain_agent.classifier import Classifier
 from secondbrain_agent.importers import chatgpt as chatgpt_importer
 from secondbrain_agent.importers import claude as claude_importer
 from secondbrain_agent.llm import (
-    DEFAULT_MAX_OUTPUT_TOKENS,
-    DEFAULT_ANTHROPIC_MODEL,
-    DEFAULT_OLLAMA_BASE_URL,
-    DEFAULT_OLLAMA_MODEL,
-    DEFAULT_OPENAI_MODEL,
-    DEFAULT_PROVIDER,
-    DEFAULT_REMOTE_BASE_URL,
-    DEFAULT_REMOTE_MODEL,
-    DEFAULT_TIMEOUT_SECONDS,
     AnthropicProvider,
     LLMProvider,
     OllamaProvider,
@@ -139,18 +130,42 @@ def _find_process_targets(
     ]
 
 
-def _parse_int(value, default: int) -> int:
+def _required(cfg: dict, key: str, context: str):
+    if key not in cfg or cfg.get(key) is None:
+        raise click.ClickException(
+            f"Missing required config value: {context}.{key}. "
+            "Add it to config.yaml."
+        )
+    return cfg[key]
+
+
+def _required_int(cfg: dict, key: str, context: str) -> int:
+    value = _required(cfg, key, context)
     try:
         return int(value)
-    except (TypeError, ValueError):
-        return default
+    except (TypeError, ValueError) as exc:
+        raise click.ClickException(
+            f"Invalid integer config value: {context}.{key}={value!r}"
+        ) from exc
 
 
-def _parse_float(value, default: float) -> float:
+def _required_float(cfg: dict, key: str, context: str) -> float:
+    value = _required(cfg, key, context)
     try:
         return float(value)
-    except (TypeError, ValueError):
-        return default
+    except (TypeError, ValueError) as exc:
+        raise click.ClickException(
+            f"Invalid float config value: {context}.{key}={value!r}"
+        ) from exc
+
+
+def _required_list(cfg: dict, key: str, context: str) -> list:
+    value = _required(cfg, key, context)
+    if not isinstance(value, list):
+        raise click.ClickException(
+            f"Invalid list config value: {context}.{key} must be a list."
+        )
+    return value
 
 
 def _llm_config(cfg: dict) -> dict:
@@ -158,28 +173,21 @@ def _llm_config(cfg: dict) -> dict:
 
 
 def _llm_provider_name(cfg: dict) -> str:
-    return str(_llm_config(cfg).get("provider", DEFAULT_PROVIDER)).lower()
+    return str(_required(_llm_config(cfg), "provider", "llm")).lower()
 
 
 def _llm_model_name(cfg: dict) -> str:
     llm_cfg = _llm_config(cfg)
-    provider_name = _llm_provider_name(cfg)
-    if provider_name == "openai":
-        return str(llm_cfg.get("model", DEFAULT_OPENAI_MODEL))
-    if provider_name in ("remote", "openai-compatible", "openai_compatible"):
-        return str(
-            llm_cfg.get("model")
-            or os.environ.get("REMOTE_LLM_MODEL")
-            or DEFAULT_REMOTE_MODEL
-        )
-    return str(llm_cfg.get("model", DEFAULT_OLLAMA_MODEL))
+    return str(_required(llm_cfg, "model", "llm"))
 
 
 def _llm_max_output_tokens(llm_cfg: dict) -> int:
-    return _parse_int(
-        llm_cfg.get("max_output_tokens", llm_cfg.get("max_tokens")),
-        DEFAULT_MAX_OUTPUT_TOKENS,
-    )
+    if "max_tokens" in llm_cfg and "max_output_tokens" not in llm_cfg:
+        raise click.ClickException(
+            "Missing required config value: llm.max_output_tokens. "
+            "Rename llm.max_tokens to llm.max_output_tokens in config.yaml."
+        )
+    return _required_int(llm_cfg, "max_output_tokens", "llm")
 
 
 def _build_llm_provider(cfg: dict) -> LLMProvider:
@@ -193,20 +201,17 @@ def _build_llm_provider(cfg: dict) -> LLMProvider:
             raise click.ClickException("OPENAI_API_KEY not set. Add it to .env or environment.")
         return OpenAIProvider(
             api_key=api_key,
-            model=str(llm_cfg.get("model", DEFAULT_OPENAI_MODEL)),
+            model=str(_required(llm_cfg, "model", "llm")),
             max_output_tokens=max_output_tokens,
         )
 
     if provider_name == "ollama":
         return OllamaProvider(
-            model=str(llm_cfg.get("model", DEFAULT_OLLAMA_MODEL)),
-            base_url=str(llm_cfg.get("base_url", DEFAULT_OLLAMA_BASE_URL)),
-            temperature=_parse_float(llm_cfg.get("temperature"), 0.2),
-            num_ctx=_parse_int(llm_cfg.get("num_ctx"), 4096),
-            timeout_seconds=_parse_int(
-                llm_cfg.get("timeout_seconds"),
-                DEFAULT_TIMEOUT_SECONDS,
-            ),
+            model=str(_required(llm_cfg, "model", "llm")),
+            base_url=str(_required(llm_cfg, "base_url", "llm")),
+            temperature=_required_float(llm_cfg, "temperature", "llm"),
+            num_ctx=_required_int(llm_cfg, "num_ctx", "llm"),
+            timeout_seconds=_required_int(llm_cfg, "timeout_seconds", "llm"),
             max_output_tokens=max_output_tokens,
         )
 
@@ -217,22 +222,11 @@ def _build_llm_provider(cfg: dict) -> LLMProvider:
             or None
         )
         return OpenAICompatibleProvider(
-            model=str(
-                llm_cfg.get("model")
-                or os.environ.get("REMOTE_LLM_MODEL")
-                or DEFAULT_REMOTE_MODEL
-            ),
-            base_url=str(
-                llm_cfg.get("base_url")
-                or os.environ.get("REMOTE_LLM_BASE_URL")
-                or DEFAULT_REMOTE_BASE_URL
-            ),
+            model=str(_required(llm_cfg, "model", "llm")),
+            base_url=str(_required(llm_cfg, "base_url", "llm")),
             api_key=api_key,
-            temperature=_parse_float(llm_cfg.get("temperature"), 0.2),
-            timeout_seconds=_parse_int(
-                llm_cfg.get("timeout_seconds"),
-                DEFAULT_TIMEOUT_SECONDS,
-            ),
+            temperature=_required_float(llm_cfg, "temperature", "llm"),
+            timeout_seconds=_required_int(llm_cfg, "timeout_seconds", "llm"),
             max_output_tokens=max_output_tokens,
         )
 
@@ -241,7 +235,9 @@ def _build_llm_provider(cfg: dict) -> LLMProvider:
 
 def _build_anthropic_provider(cfg: dict) -> LLMProvider:
     classification_cfg = cfg.get("classification", {}) or {}
-    escalation_cfg = classification_cfg.get("escalation", {}) or {}
+    escalation_cfg = _required(classification_cfg, "escalation", "classification")
+    if not isinstance(escalation_cfg, dict):
+        raise click.ClickException("Invalid config value: classification.escalation must be a map.")
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
         raise click.ClickException(
@@ -249,18 +245,16 @@ def _build_anthropic_provider(cfg: dict) -> LLMProvider:
         )
     return AnthropicProvider(
         api_key=api_key,
-        model=str(
-            escalation_cfg.get("model")
-            or os.environ.get("ANTHROPIC_MODEL")
-            or DEFAULT_ANTHROPIC_MODEL
+        model=str(_required(escalation_cfg, "model", "classification.escalation")),
+        timeout_seconds=_required_int(
+            escalation_cfg,
+            "timeout_seconds",
+            "classification.escalation",
         ),
-        timeout_seconds=_parse_int(
-            escalation_cfg.get("timeout_seconds"),
-            DEFAULT_TIMEOUT_SECONDS,
-        ),
-        max_output_tokens=_parse_int(
-            escalation_cfg.get("max_output_tokens"),
-            DEFAULT_MAX_OUTPUT_TOKENS,
+        max_output_tokens=_required_int(
+            escalation_cfg,
+            "max_output_tokens",
+            "classification.escalation",
         ),
     )
 
@@ -268,42 +262,24 @@ def _build_anthropic_provider(cfg: dict) -> LLMProvider:
 def _classification_paths(cfg: dict) -> tuple[Path, dict, Path, Path]:
     vault_path = Path(cfg["obsidian"]["vault_path"])
     classification_cfg = cfg.get("classification", {}) or {}
-    classification_dir = vault_path / classification_cfg.get(
-        "classification_dir", "_Agent/Classification"
+    classification_dir = vault_path / str(
+        _required(classification_cfg, "classification_dir", "classification")
     )
-    candidates_dir = vault_path / classification_cfg.get(
-        "category_candidates_dir", "00_Inbox/Category_Candidates"
+    candidates_dir = vault_path / str(
+        _required(classification_cfg, "category_candidates_dir", "classification")
     )
     return vault_path, classification_cfg, classification_dir, candidates_dir
 
 
 def _classification_thresholds(classification_cfg: dict) -> dict:
-    thresholds = classification_cfg.get("thresholds", {}) or {}
-    primary_cfg = classification_cfg.get("primary", {}) or {}
-    escalation_cfg = classification_cfg.get("escalation", {}) or {}
+    thresholds = _required(classification_cfg, "thresholds", "classification")
+    if not isinstance(thresholds, dict):
+        raise click.ClickException("Invalid config value: classification.thresholds must be a map.")
     return {
-        "remote_auto_link": _parse_float(
-            thresholds.get(
-                "remote_auto_link",
-                primary_cfg.get("confidence_threshold", 0.82),
-            ),
-            0.82,
-        ),
-        "remote_escalate_min": _parse_float(
-            thresholds.get(
-                "remote_escalate_min",
-                escalation_cfg.get("trigger_above_confidence", 0.45),
-            ),
-            0.45,
-        ),
-        "claude_auto_link": _parse_float(
-            thresholds.get("claude_auto_link", escalation_cfg.get("confidence_threshold", 0.86)),
-            0.86,
-        ),
-        "claude_candidate": _parse_float(
-            thresholds.get("claude_candidate", escalation_cfg.get("candidate_threshold", 0.75)),
-            0.75,
-        ),
+        "remote_auto_link": _required_float(thresholds, "remote_auto_link", "classification.thresholds"),
+        "remote_escalate_min": _required_float(thresholds, "remote_escalate_min", "classification.thresholds"),
+        "claude_auto_link": _required_float(thresholds, "claude_auto_link", "classification.thresholds"),
+        "claude_candidate": _required_float(thresholds, "claude_candidate", "classification.thresholds"),
     }
 
 
@@ -720,19 +696,10 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
     """Classify summary notes into Project/Area links and category candidates."""
     cfg = ctx.obj["cfg"]
     vault_path, classification_cfg, classification_dir, candidates_dir = _classification_paths(cfg)
-    target_dirs = classification_cfg.get("target_dirs") or [
-        cfg["obsidian"]["summary_notes_dir"],
-        "40_Permanent/Candidates",
-        "30_Resources/Syntheses",
-    ]
-    excluded_dirs = classification_cfg.get("excluded_dirs") or [
-        "00_Inbox/AI_Chats/Raw",
-        "00_Inbox/AI_Chats/Needs_Review",
-        ".obsidian",
-        "_Agent",
-    ]
-    project_dirs = classification_cfg.get("project_dirs") or ["10_Projects"]
-    area_dirs = classification_cfg.get("area_dirs") or ["20_Areas"]
+    target_dirs = _required_list(classification_cfg, "target_dirs", "classification")
+    excluded_dirs = _required_list(classification_cfg, "excluded_dirs", "classification")
+    project_dirs = _required_list(classification_cfg, "project_dirs", "classification")
+    area_dirs = _required_list(classification_cfg, "area_dirs", "classification")
     thresholds = _classification_thresholds(classification_cfg)
 
     notes = candidate_summary_notes(
@@ -759,17 +726,20 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
         return
 
     primary_provider = _build_llm_provider(cfg)
-    escalation_cfg = classification_cfg.get("escalation", {}) or {}
+    escalation_cfg = _required(classification_cfg, "escalation", "classification")
+    if not isinstance(escalation_cfg, dict):
+        raise click.ClickException("Invalid config value: classification.escalation must be a map.")
     claude_provider = (
         _build_anthropic_provider(cfg)
-        if bool(escalation_cfg.get("enabled", True))
+        if bool(_required(escalation_cfg, "enabled", "classification.escalation"))
         else None
     )
     feedback_context = read_feedback_context(
         classification_dir,
-        max_lines=_parse_int(
-            escalation_cfg.get("max_feedback_examples"),
-            20,
+        max_lines=_required_int(
+            escalation_cfg,
+            "max_feedback_examples",
+            "classification.escalation",
         ),
     )
 
@@ -836,7 +806,7 @@ def review_categories(ctx: click.Context) -> None:
     """Write an Obsidian dashboard for pending category candidates."""
     cfg = ctx.obj["cfg"]
     vault_path, classification_cfg, _, candidates_dir = _classification_paths(cfg)
-    reviews_dir = vault_path / classification_cfg.get("reviews_dir", "_Agent/Reviews")
+    reviews_dir = vault_path / str(_required(classification_cfg, "reviews_dir", "classification"))
     review_path = reviews_dir / "Category Review.md"
     out_path = write_category_review(vault_path, candidates_dir, review_path)
     click.echo(f"Category review written to: {out_path}")
@@ -851,8 +821,8 @@ def apply_feedback(ctx: click.Context, dry_run: bool) -> None:
     vault_path, classification_cfg, classification_dir, candidates_dir = _classification_paths(cfg)
     catalog = build_domain_catalog(
         vault_path,
-        classification_cfg.get("project_dirs") or ["10_Projects"],
-        classification_cfg.get("area_dirs") or ["20_Areas"],
+        _required_list(classification_cfg, "project_dirs", "classification"),
+        _required_list(classification_cfg, "area_dirs", "classification"),
     )
     actions = apply_category_feedback(
         vault_path,
