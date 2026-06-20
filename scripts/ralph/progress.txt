@@ -497,3 +497,17 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - `config.yaml` and `.env` should be treated as a pair when users run the CLI through aliases or absolute `--config` paths
 ---
+
+## 2026-06-20 - S031
+- Fixed `classify-notes` crash on YAML date/datetime frontmatter:
+  - YAML frontmatter can parse date-like values into Python `date` or `datetime` objects
+  - `_classification_prompt` previously passed raw frontmatter directly to `json.dumps`
+  - Added JSON-safe conversion for dates, datetimes, paths, dicts, lists, and tuples before prompt serialization
+- Added regression coverage:
+  - Summary note frontmatter containing `date` and timezone-aware `datetime` now classifies without raising `TypeError`
+- Tests run:
+  - `pytest tests/test_domain_linking.py` — 7 passed
+  - `pytest` — 554 passed
+- **Learnings for future iterations:**
+  - Any Obsidian YAML frontmatter sent to LLM prompts must be normalized to JSON-safe primitives first
+---

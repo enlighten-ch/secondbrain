@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -328,6 +328,8 @@ def _classification_prompt(
     mode: str,
     feedback_context: str,
 ) -> str:
+    domains_json = json.dumps(_json_safe(domains), ensure_ascii=False, indent=2)
+    note_payload_json = json.dumps(_json_safe(note_payload), ensure_ascii=False, indent=2)
     return f"""\
 You classify Obsidian summary notes into existing Projects and Areas.
 
@@ -341,13 +343,13 @@ Rules:
 - Confidence must be between 0.0 and 1.0.
 
 Existing domains:
-{json.dumps(domains, ensure_ascii=False, indent=2)}
+{domains_json}
 
 User feedback and policy context:
 {feedback_context or "(none)"}
 
 Note to classify:
-{json.dumps(note_payload, ensure_ascii=False, indent=2)}
+{note_payload_json}
 
 Return exactly this JSON shape:
 {{
@@ -361,6 +363,20 @@ Return exactly this JSON shape:
   "rationale": "short explanation"
 }}
 """
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, tuple):
+        return [_json_safe(v) for v in value]
+    return value
 
 
 def parse_link_decision(raw: str, method: str = "unknown") -> LinkDecision:

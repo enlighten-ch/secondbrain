@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 
@@ -105,6 +106,42 @@ def test_classify_note_auto_links_existing_domains(tmp_path: Path) -> None:
     assert fm["project_links"] == ["[[10_Projects/secondbrain]]"]
     assert "### Projects" in body
     assert "[[20_Areas/Knowledge Management]]" in body
+
+
+def test_classify_note_handles_yaml_datetime_frontmatter(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
+        {
+            "type": "ai-chat-summary",
+            "title": "Dated note",
+            "created": date(2026, 6, 20),
+            "classified_at": datetime(2026, 6, 20, 12, 0, tzinfo=timezone.utc),
+        },
+        "# Dated note\n\nBody",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+    provider = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.9,
+                    "rationale": "Matches secondbrain.",
+                }
+            ],
+            "new_categories": [],
+            "rationale": "Dated metadata should be serializable.",
+        }
+    )
+
+    decision = classify_note(summary, catalog, provider, claude_provider=None)
+
+    assert decision.status == "linked"
+    assert "2026-06-20" in provider.prompts[0]
+    assert "2026-06-20T12:00:00+00:00" in provider.prompts[0]
 
 
 def test_claude_new_category_writes_candidate_and_apply_feedback_approves(tmp_path: Path) -> None:
