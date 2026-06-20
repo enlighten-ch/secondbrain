@@ -185,7 +185,7 @@ python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resource
 python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries
 ```
 
-By default it only fills missing `title` values from the first body line. Add `--overwrite` only when you intentionally want to replace existing titles.
+By default it overwrites existing `title` values from the first body line/H1. Add `--preserve-existing` only when you want to fill missing titles while keeping existing titles unchanged. Skipped notes print a `reason=...` value.
 
 ### Scan for new exports
 

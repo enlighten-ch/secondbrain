@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import yaml
@@ -40,7 +41,7 @@ def test_update_title_fills_missing_title_from_first_heading(tmp_path: Path) -> 
     assert _frontmatter(note)["title"] == "Summary Header"
 
 
-def test_update_title_keeps_existing_title_without_overwrite(tmp_path: Path) -> None:
+def test_update_title_overwrites_existing_title_by_default(tmp_path: Path) -> None:
     note = tmp_path / "note.md"
     note.write_text(
         "---\ntitle: Existing Title\n---\n\n# New Header\n\nBody",
@@ -49,21 +50,21 @@ def test_update_title_keeps_existing_title_without_overwrite(tmp_path: Path) -> 
 
     result = backfill_note_titles.update_title(note)
 
-    assert result == "skip:title-exists"
-    assert _frontmatter(note)["title"] == "Existing Title"
+    assert result == "updated:New Header"
+    assert _frontmatter(note)["title"] == "New Header"
 
 
-def test_update_title_overwrites_when_requested(tmp_path: Path) -> None:
+def test_update_title_preserves_existing_title_when_requested(tmp_path: Path) -> None:
     note = tmp_path / "note.md"
     note.write_text(
         "---\ntitle: Existing Title\n---\n\n# New Header\n\nBody",
         encoding="utf-8",
     )
 
-    result = backfill_note_titles.update_title(note, overwrite=True)
+    result = backfill_note_titles.update_title(note, preserve_existing=True)
 
-    assert result == "updated:New Header"
-    assert _frontmatter(note)["title"] == "New Header"
+    assert result == "skip:title-exists"
+    assert _frontmatter(note)["title"] == "Existing Title"
 
 
 def test_update_title_dry_run_does_not_write(tmp_path: Path) -> None:
@@ -74,3 +75,25 @@ def test_update_title_dry_run_does_not_write(tmp_path: Path) -> None:
 
     assert result == "updated:Summary Header"
     assert "title" not in _frontmatter(note)
+
+
+def test_main_prints_skip_reason_for_preserved_existing_title(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    note = tmp_path / "note.md"
+    note.write_text(
+        "---\ntitle: Existing Title\n---\n\n# New Header\n\nBody",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["backfill_note_titles.py", str(tmp_path), "--preserve-existing"],
+    )
+
+    exit_code = backfill_note_titles.main()
+
+    assert exit_code == 0
+    assert "reason=title-exists" in capsys.readouterr().out

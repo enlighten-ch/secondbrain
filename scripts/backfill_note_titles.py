@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Backfill missing Obsidian frontmatter titles from the first note body line."""
+"""Backfill Obsidian frontmatter titles from the first note body line."""
 
 from __future__ import annotations
 
@@ -42,13 +42,18 @@ def render_note(frontmatter: dict[str, Any], body: str) -> str:
     return f"---\n{rendered}\n---\n{body.lstrip()}"
 
 
-def update_title(path: Path, *, overwrite: bool = False, dry_run: bool = False) -> str:
+def update_title(
+    path: Path,
+    *,
+    preserve_existing: bool = False,
+    dry_run: bool = False,
+) -> str:
     content = path.read_text(encoding="utf-8")
     frontmatter, body = split_frontmatter(content)
     title = first_body_title(body)
     if not title:
         return "skip:no-body-title"
-    if frontmatter.get("title") and not overwrite:
+    if frontmatter.get("title") and preserve_existing:
         return "skip:title-exists"
     if not dry_run:
         frontmatter["title"] = title
@@ -64,13 +69,13 @@ def iter_notes(root: Path) -> list[Path]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Fill missing frontmatter title values from each note's first body line."
+        description="Set frontmatter title values from each note's first body line."
     )
     parser.add_argument("path", type=Path, help="Markdown file or directory to scan.")
     parser.add_argument(
-        "--overwrite",
+        "--preserve-existing",
         action="store_true",
-        help="Replace existing title values instead of only filling missing titles.",
+        help="Skip notes that already have a title instead of overwriting them.",
     )
     parser.add_argument(
         "--dry-run",
@@ -83,13 +88,17 @@ def main() -> int:
     updated = 0
     skipped = 0
     for note_path in notes:
-        result = update_title(note_path, overwrite=args.overwrite, dry_run=args.dry_run)
+        result = update_title(
+            note_path,
+            preserve_existing=args.preserve_existing,
+            dry_run=args.dry_run,
+        )
         if result.startswith("updated:"):
             updated += 1
             print(f"[update] {note_path} -> {result.removeprefix('updated:')}")
         else:
             skipped += 1
-            print(f"[skip] {note_path} ({result.removeprefix('skip:')})")
+            print(f"[skip] {note_path} reason={result.removeprefix('skip:')}")
     verb = "would update" if args.dry_run else "updated"
     print(f"\nDone: {updated} {verb}, {skipped} skipped.")
     return 0

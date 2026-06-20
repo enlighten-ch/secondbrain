@@ -650,3 +650,24 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Classification output should be optimized for operator review; one-line machine-style status strings hide the exact axis/confidence reasoning users need
 ---
+
+## 2026-06-20 - S039
+- Changed note title backfill overwrite behavior:
+  - `scripts/backfill_note_titles.py` now overwrites existing frontmatter `title` values by default from the first body line/H1
+  - Added `--preserve-existing` for the previous behavior when existing titles should remain unchanged
+  - Skip output now prints an explicit `reason=...` field
+- Verified current vault behavior with dry-run:
+  - Existing summary notes would now update from H1-derived titles
+  - Dry-run reported `930 would update, 0 skipped`
+- Updated docs:
+  - README and Obsidian development guide now describe overwrite-by-default behavior and `--preserve-existing`
+- Added regression coverage:
+  - Existing titles are overwritten by default
+  - Existing titles are skipped with `--preserve-existing`
+  - CLI output includes skip reason text
+- Tests run:
+  - `pytest tests/test_backfill_note_titles.py` — 6 passed
+  - `pytest` — 564 passed
+- **Learnings for future iterations:**
+  - Migration helpers should make destructive/default-changing behavior explicit in both CLI flags and skip/update output
+---
