@@ -188,9 +188,65 @@ def test_classify_note_escalates_when_only_one_axis_is_confident(tmp_path: Path)
     assert len(remote.prompts) == 1
     assert len(claude.prompts) == 1
     assert "Classification axes are not mutually exclusive" in remote.prompts[0]
-    assert "Return exactly one best result for each configured axis" in remote.prompts[0]
-    assert "classify both axes for every" in remote.prompts[0]
+    assert "REQUIRED AXIS COVERAGE CONTRACT" in remote.prompts[0]
+    assert "You MUST return a classification result for EVERY configured axis key" in remote.prompts[0]
+    assert "If any axis is absent" in remote.prompts[0]
+    assert "your response\n    is invalid" in remote.prompts[0]
+    assert "every summary note MUST include" in remote.prompts[0]
     assert '"candidate_field": "candidate_project"' in remote.prompts[0]
+
+
+def test_classify_note_links_high_confidence_even_when_escalation_misses_axis(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
+    _write_note(vault / "20_Areas" / "Knowledge Management.md", {"title": "Knowledge Management"})
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
+        {"type": "ai-chat-summary", "title": "Secondbrain KG"},
+        "# Secondbrain KG\n\nBody",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+    remote = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.92,
+                    "rationale": "Project axis is clear.",
+                }
+            ],
+            "new_categories": [],
+            "rationale": "Only project is confidently classified.",
+        }
+    )
+    claude = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.91,
+                    "rationale": "Still a strong project match.",
+                }
+            ],
+            "new_categories": [],
+            "rationale": "Area is not clear.",
+        }
+    )
+
+    decision = classify_note(summary, catalog, remote, claude_provider=claude)
+    links = apply_link_decision(summary, decision, catalog)
+    fm, body = read_note(summary)
+
+    assert decision.status == "linked"
+    assert decision.method == "claude_escalated"
+    assert links == ["[[10_Projects/secondbrain]]"]
+    assert fm["classification_status"] == "linked"
+    assert fm["project_links"] == ["[[10_Projects/secondbrain]]"]
+    assert fm["area_links"] == []
+    assert "Missing classification axes: area." in fm["classification_rationale"]
+    assert "### Areas\n- (none)" in body
 
 
 def test_classify_note_handles_yaml_datetime_frontmatter(tmp_path: Path) -> None:

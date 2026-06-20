@@ -912,7 +912,14 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                 dry_run=dry_run,
             )
             linked += 1
-            click.echo(_format_classification_result(decision, rel, outputs=links))
+            click.echo(
+                _format_classification_result(
+                    decision,
+                    rel,
+                    axes=classification_axes,
+                    outputs=links,
+                )
+            )
         elif decision.status == "candidate":
             paths = write_category_candidates(
                 vault_path,
@@ -933,7 +940,14 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
             )
             candidates += 1
             outputs = [p.name for p in paths] if paths else ["(none)"]
-            click.echo(_format_classification_result(decision, rel, outputs=outputs))
+            click.echo(
+                _format_classification_result(
+                    decision,
+                    rel,
+                    axes=classification_axes,
+                    outputs=outputs,
+                )
+            )
         else:
             if not dry_run:
                 apply_link_decision(
@@ -945,7 +959,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                     dry_run=False,
                 )
             review += 1
-            click.echo(_format_classification_result(decision, rel))
+            click.echo(_format_classification_result(decision, rel, axes=classification_axes))
 
         if not dry_run:
             write_decision_log(
@@ -972,6 +986,7 @@ def _format_classification_result(
     decision,
     note_path: Path,
     *,
+    axes=None,
     outputs: list[str] | None = None,
 ) -> str:
     lines = [
@@ -981,19 +996,37 @@ def _format_classification_result(
         f"방법: {decision.method}",
         "분류 축:",
     ]
-    if decision.matches:
+    axis_keys = [axis.key for axis in axes] if axes is not None else []
+    match_by_axis = {match.kind: match for match in decision.matches}
+    proposal_by_axis = {proposal.kind: proposal for proposal in decision.new_categories}
+    if axis_keys:
+        for axis_key in axis_keys:
+            match = match_by_axis.get(axis_key)
+            proposal = proposal_by_axis.get(axis_key)
+            if match:
+                lines.append(
+                    f"  - {match.kind}: {match.title} "
+                    f"(existing, confidence={match.confidence:.2f})"
+                )
+            elif proposal:
+                lines.append(
+                    f"  - {proposal.kind}: {proposal.title} "
+                    f"(new, confidence={proposal.confidence:.2f})"
+                )
+            else:
+                lines.append(f"  - {axis_key}: (unclassified, confidence=0.00)")
+    else:
         for match in decision.matches:
             lines.append(
                 f"  - {match.kind}: {match.title} "
                 f"(existing, confidence={match.confidence:.2f})"
             )
-    if decision.new_categories:
         for proposal in decision.new_categories:
             lines.append(
                 f"  - {proposal.kind}: {proposal.title} "
                 f"(new, confidence={proposal.confidence:.2f})"
             )
-    if not decision.matches and not decision.new_categories:
+    if not axis_keys and not decision.matches and not decision.new_categories:
         lines.append("  - (none)")
     if outputs:
         lines.extend(["결과:", *[f"  - {output}" for output in outputs if output]])

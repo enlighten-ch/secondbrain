@@ -690,3 +690,22 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Vault migration scripts should report both metadata updates and filesystem rename decisions separately because filename collisions are common in imported chat archives
 ---
+
+## 2026-06-20 - S041
+- Strengthened classification axis coverage:
+  - The classification prompt now includes a required axis coverage contract
+  - The LLM is explicitly instructed to return one result for every configured axis, including both Project and Area
+  - Low-confidence or uncertain axes must still be returned with calibrated confidence instead of being omitted
+- Fixed high-confidence classification handling:
+  - High-confidence Project/Area matches are now accepted as `linked` even if another axis is missing after escalation
+  - Missing axes are recorded in the classification rationale instead of forcing the whole note to `needs_review`
+  - Terminal output lists every configured axis and shows missing axes as `(unclassified, confidence=0.00)`
+- Updated docs:
+  - README and development guide now describe independent axis acceptance and missing-axis reporting
+- Added regression coverage:
+  - High-confidence matches remain linked when escalation omits another axis
+  - Prompt tests assert the required axis coverage contract
+  - CLI output includes unclassified configured axes
+- **Learnings for future iterations:**
+  - Prompt-level axis requirements and post-processing acceptance rules must both be enforced; prompt compliance alone is not enough to protect KG updates
+---

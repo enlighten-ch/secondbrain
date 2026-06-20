@@ -355,11 +355,7 @@ def classify_note(
     primary_auto_new = [
         p for p in primary.new_categories if p.confidence >= remote_auto_link
     ]
-    if (primary_confident or primary_auto_new) and _has_all_configured_axes(
-        primary_confident,
-        primary_auto_new,
-        resolved_axes,
-    ):
+    if (primary_confident or primary_auto_new) and claude_provider is None:
         return LinkDecision(
             status="linked",
             method="remote_auto_new_category" if primary_auto_new else "remote_auto",
@@ -369,7 +365,12 @@ def classify_note(
             ),
             matches=primary_confident,
             new_categories=primary_auto_new,
-            rationale=primary.rationale,
+            rationale=_with_missing_axis_note(
+                primary.rationale,
+                primary_confident,
+                primary_auto_new,
+                resolved_axes,
+            ),
         )
 
     should_escalate = (
@@ -398,11 +399,7 @@ def classify_note(
         claude_auto_new = [
             p for p in escalated.new_categories if p.confidence >= claude_auto_link
         ]
-        if (claude_confident or claude_auto_new) and _has_all_configured_axes(
-            claude_confident,
-            claude_auto_new,
-            resolved_axes,
-        ):
+        if claude_confident or claude_auto_new:
             return LinkDecision(
                 status="linked",
                 method="claude_auto_new_category" if claude_auto_new else "claude_escalated",
@@ -412,7 +409,30 @@ def classify_note(
                 ),
                 matches=claude_confident,
                 new_categories=claude_auto_new,
-                rationale=escalated.rationale,
+                rationale=_with_missing_axis_note(
+                    escalated.rationale,
+                    claude_confident,
+                    claude_auto_new,
+                    resolved_axes,
+                ),
+            )
+        if primary_confident or primary_auto_new:
+            return LinkDecision(
+                status="linked",
+                method="remote_auto_after_incomplete_escalation",
+                confidence=max(
+                    [m.confidence for m in primary_confident]
+                    + [p.confidence for p in primary_auto_new]
+                ),
+                matches=primary_confident,
+                new_categories=primary_auto_new,
+                rationale=_with_missing_axis_note(
+                    primary.rationale
+                    or "Claude escalation did not improve the high-confidence remote classification.",
+                    primary_confident,
+                    primary_auto_new,
+                    resolved_axes,
+                ),
             )
         strong_new = [
             p
@@ -487,15 +507,21 @@ Rules:
 - Prefer existing domains when they fit the note.
 - Classification axes are not mutually exclusive. A note can and often should
   belong to multiple axes at the same time.
-- Evaluate every configured axis independently. Do not stop after classifying
-  only one axis.
-- Return exactly one best result for each configured axis whenever possible:
-  either an existing domain in "matches" or a new domain in "new_categories".
-- For the standard "project" and "area" axes, classify both axes for every
-  summary note. A Project and an Area answer are both expected.
-- If an axis has no good existing domain, return a "new_categories" item for
-  that axis with the best title and calibrated confidence instead of omitting
-  the axis.
+- REQUIRED AXIS COVERAGE CONTRACT:
+  - You MUST return a classification result for EVERY configured axis key.
+  - NEVER omit an axis, even when confidence is low or the note seems weakly related.
+  - Do not stop after classifying one axis. Classify all axes independently.
+  - The union of "matches" and "new_categories" MUST contain exactly one best
+    result for each configured axis key.
+  - For the standard "project" and "area" axes, every summary note MUST include
+    one Project result and one Area result.
+  - If no existing domain fits an axis, return a "new_categories" item for that
+    axis with a provisional best title, calibrated confidence, and rationale.
+  - If confidence is low, still return the axis result with low confidence and
+    explain the uncertainty in rationale.
+  - Before returning, verify that every configured axis key appears once in
+    either "matches" or "new_categories". If any axis is absent, your response
+    is invalid.
 - Only return existing domain titles in "matches".
 - Use "new_categories" only when the existing domains are insufficient for
   that specific axis.
@@ -644,17 +670,27 @@ def _has_all_available_axes(
     return available.issubset(matched)
 
 
-def _has_all_configured_axes(
+def _missing_axis_keys(
     matches: list[DomainMatch],
     proposals: list[CategoryProposal],
     axes: Iterable[ClassificationAxis],
-) -> bool:
-    required = {axis.key for axis in axes}
-    if not required:
-        return False
+) -> list[str]:
     covered = {match.kind for match in matches}
     covered.update(proposal.kind for proposal in proposals)
-    return required.issubset(covered)
+    return [axis.key for axis in axes if axis.key not in covered]
+
+
+def _with_missing_axis_note(
+    rationale: str,
+    matches: list[DomainMatch],
+    proposals: list[CategoryProposal],
+    axes: Iterable[ClassificationAxis],
+) -> str:
+    missing = _missing_axis_keys(matches, proposals, axes)
+    if not missing:
+        return rationale
+    note = "Missing classification axes: " + ", ".join(missing) + "."
+    return f"{rationale} {note}".strip() if rationale else note
 
 
 def _validated_matches(

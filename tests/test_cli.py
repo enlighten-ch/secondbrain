@@ -17,6 +17,7 @@ from secondbrain_agent.cli import (
     main,
 )
 from secondbrain_agent.domain_linking import CategoryProposal, DomainMatch, LinkDecision
+from secondbrain_agent.domain_linking import legacy_axes
 from secondbrain_agent.llm import OpenAICompatibleProvider
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -180,6 +181,7 @@ class TestClassificationCommands:
         output = _format_classification_result(
             decision,
             Path("summaries/note.md"),
+            axes=legacy_axes(),
             outputs=["Knowledge Systems.md"],
         )
 
@@ -193,6 +195,24 @@ class TestClassificationCommands:
         assert "Knowledge Systems.md" in output
         assert "Rationale:" in output
         assert "overall: Existing areas were insufficient" in output
+
+    def test_classification_result_output_lists_unclassified_axes(self):
+        decision = LinkDecision(
+            status="linked",
+            method="claude_escalated",
+            confidence=0.91,
+            matches=[DomainMatch("project", "secondbrain", 0.91)],
+            rationale="Area missing.",
+        )
+
+        output = _format_classification_result(
+            decision,
+            Path("summaries/note.md"),
+            axes=legacy_axes(),
+        )
+
+        assert "project: secondbrain (existing, confidence=0.91)" in output
+        assert "area: (unclassified, confidence=0.00)" in output
 
     def test_classify_notes_dry_run_does_not_require_api_keys(self, tmp_path):
         cfg = _make_config(tmp_path)

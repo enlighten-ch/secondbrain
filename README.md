@@ -223,12 +223,16 @@ classification:
 Initial policy:
 
 ```text
-remote confidence >= 0.82 on both available axes -> auto-link existing Project and Area
-only one axis is confident, or confidence is mixed -> escalate to Claude
-Claude high confidence on both axes                -> auto-link existing Project and Area
-Claude high confidence new domain on all axes      -> create domain notes and link immediately
-Claude medium confidence new domain                -> write category candidate
-still ambiguous                                    -> classification_status: needs_review
+The LLM prompt requires one classification result for every configured axis.
+Each axis is evaluated independently, so Project and Area can both be assigned.
+
+remote confidence >= 0.82 on any axis      -> auto-link that axis when Claude is disabled
+mixed or incomplete axis confidence        -> escalate to Claude
+Claude high confidence existing domain     -> auto-link that axis
+Claude high confidence new domain          -> create that domain note and link it immediately
+Claude medium confidence new domain        -> write category candidate
+missing/low-confidence axes after fallback -> keep linked high-confidence axes and mark missing axes in rationale
+still no confident axis                    -> classification_status: needs_review
 ```
 
 Claude API keys must be provided through environment variables, not committed config. Claude model and timeout settings stay in `config.yaml`.

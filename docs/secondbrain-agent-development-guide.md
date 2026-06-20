@@ -281,22 +281,28 @@ classification:
 초기 정책:
 
 ```text
-remote LLM confidence >= 0.82 on both available axes
-→ 기존 Project와 Area 자동 링크
+LLM prompt는 모든 configured axis에 대해 반드시 하나의 분류 결과를 내도록 강제한다.
+Project와 Area는 독립 축이므로 하나의 note가 두 축에 동시에 속할 수 있다.
 
-한 축만 high confidence이거나 confidence가 애매함
-→ Claude API escalation으로 다른 축 보완
+remote LLM confidence >= 0.82이고 Claude 비활성
+→ 해당 axis를 즉시 자동 링크
 
-Claude도 기존 domain과 Project/Area 양쪽 high confidence 매칭
-→ 기존 Project와 Area 자동 링크
+한 축만 high confidence이거나 confidence가 섞여 있음
+→ Claude API escalation으로 각 axis를 다시 평가
 
-Claude가 Project/Area 양쪽을 high confidence existing/new domain으로 판단
-→ 기존 domain은 링크하고, 새 domain은 공식 Project/Area note로 생성 후 즉시 링크
+Claude가 특정 axis를 high confidence existing domain으로 판단
+→ 해당 axis를 자동 링크
 
-Claude가 medium confidence 새 domain 필요 판단
+Claude가 특정 axis를 high confidence new domain으로 판단
+→ 해당 axis의 공식 domain note를 생성하고 즉시 링크
+
+Claude가 특정 axis를 medium confidence 새 domain으로 판단
 → category candidate note 생성
 
-둘 다 애매함
+일부 axis가 누락되거나 low confidence지만 다른 axis가 high confidence
+→ high-confidence axis는 linked로 반영하고 누락 axis는 rationale과 terminal 출력에 표시
+
+모든 axis가 애매함
 → classification_status: needs_review
 ```
 
