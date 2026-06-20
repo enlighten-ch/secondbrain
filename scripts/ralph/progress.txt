@@ -739,3 +739,21 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Obsidian metadata compatibility fields and graph link fields need to be updated together; otherwise Dataview and graph views can disagree about classification state
 ---
+
+## 2026-06-20 - S044
+- Added Obsidian-safe English tag sanitization:
+  - New `secondbrain_agent.tags` module validates and sanitizes tags
+  - Classification prompts now require English lowercase ASCII tags without a leading `#`
+  - Classifier parsing sanitizes LLM tag output before it reaches `ClassificationResult`
+  - Summary rendering defensively sanitizes tags before writing YAML frontmatter
+- Extended bulk tag helper:
+  - `scripts/edit_note_tags.py --sanitize` rewrites invalid existing tags
+  - `--translate-korean --config config.yaml` calls the configured remote OpenAI-compatible LLM to convert Korean/non-English tags to English slug tags
+  - Existing tag edits now compare raw stored tags against sanitized output, so invalid tags are no longer skipped as `no-change`
+- Added regression coverage:
+  - Tag sanitizer validation, invalid tag detection, numeric-only tag repair
+  - Classifier and summarizer invalid tag sanitization
+  - Helper sanitize and remote-translation paths with fake providers
+- **Learnings for future iterations:**
+  - Tag cleanup needs both prompt constraints and deterministic post-processing; LLM instructions alone do not protect Obsidian metadata from invalid tags
+---

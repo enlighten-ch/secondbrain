@@ -231,9 +231,11 @@ python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resource
 python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --add ai-chat-summary --dry-run
 python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --remove raw --rename ai-chat=ai-chat-summary
 python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --set ai-chat-summary --set knowledge
+python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --sanitize
+python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --translate-korean --config config.yaml --dry-run
 ```
 
-tag helper는 YAML frontmatter의 `tags`를 대상으로 `--add`, `--remove`, `--rename OLD=NEW`, `--set`, `--dry-run`을 지원한다. `#tag` 형태 입력은 `tag`로 정규화하고, 순서를 유지하면서 중복을 제거한다. 변경이 없는 note는 `reason=no-change`로 skip된다.
+tag helper는 YAML frontmatter의 `tags`를 대상으로 `--add`, `--remove`, `--rename OLD=NEW`, `--set`, `--sanitize`, `--translate-korean`, `--dry-run`을 지원한다. tag는 영문 소문자 Obsidian-safe 값으로 저장하며 ASCII letter, number, hyphen, underscore, nested tag용 `/`만 허용한다. `#tag` 형태 입력은 `tag`로 정규화하고, 순서를 유지하면서 중복을 제거한다. `--translate-korean`은 `config.yaml`의 remote OpenAI-compatible LLM을 호출해 한글/non-English tag를 영어 tag로 변환한 뒤 저장한다. 변경이 없는 note는 `reason=no-change`로 skip된다.
 
 ### 5.3 Classify Notes
 

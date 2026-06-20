@@ -10,6 +10,7 @@ from secondbrain_agent.classifier import ClassificationResult
 from secondbrain_agent.llm import LLMProvider
 from secondbrain_agent.models import Conversation
 from secondbrain_agent.obsidian_writer import safe_filename
+from secondbrain_agent.tags import sanitize_tags
 
 _PROMPT_TEMPLATE = """\
 You are a knowledge assistant. Analyze the following AI conversation and produce a structured summary.
@@ -73,7 +74,7 @@ def render_summary_note(
     project = classification.project if classification else "unknown"
     area = classification.area if classification else "unknown"
     tags = classification.tags if classification else []
-    tags = ["ai-chat-summary", *[tag for tag in tags if tag != "ai-chat-summary"]]
+    tags = sanitize_tags(["ai-chat-summary", *[tag for tag in tags if tag != "ai-chat-summary"]])
     permanent_candidate = classification.permanent_candidate if classification else False
     sensitivity = classification.sensitivity if classification else "low"
     confidence = classification.confidence if classification else 0.0

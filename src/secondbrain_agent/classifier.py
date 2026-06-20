@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 from secondbrain_agent.llm import LLMProvider
 from secondbrain_agent.models import Conversation
+from secondbrain_agent.tags import sanitize_tags
 
 _VALID_SENSITIVITIES = ("low", "medium", "high")
 _DEFAULT_NOTE_TYPES = ["summary", "how-to", "reference", "log", "idea", "meeting", "other"]
@@ -30,6 +31,10 @@ Configured projects: {projects}
 Configured areas: {areas}
 Valid note types: {note_types}
 Valid sensitivity levels: low, medium, high
+Tag rules: tags must be English lowercase Obsidian-safe values without a
+leading #. Use only ASCII letters, numbers, hyphens, underscores, or / for
+nested tags. Translate non-English concepts to concise English tags. Do not
+use spaces, punctuation, or tags made only of numbers.
 
 Return ONLY valid JSON with exactly these keys:
 {{
@@ -128,7 +133,7 @@ class Classifier:
         if self._areas and area not in self._areas:
             area = "unknown"
 
-        tags = [str(t) for t in data["tags"]] if isinstance(data["tags"], list) else []
+        tags = sanitize_tags(data["tags"]) if isinstance(data["tags"], list) else []
 
         note_type = str(data["note_type"])
         if note_type not in self._note_types:

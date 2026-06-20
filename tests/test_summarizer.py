@@ -429,6 +429,12 @@ class TestRenderSummaryNoteClassification:
         assert '"python"' in note
         assert '"algorithms"' in note
 
+    def test_classification_tags_are_sanitized_in_frontmatter(self):
+        conv = _make_conv()
+        cls = _make_classification(tags=["#AI Chat", "C++ Notes", "2026"])
+        note = render_summary_note(conv, _CANNED_SUMMARY, classification=cls)
+        assert 'tags: ["ai-chat-summary", "ai-chat", "c-notes", "tag-2026"]' in note
+
     def test_classification_tags_empty_list(self):
         conv = _make_conv()
         cls = _make_classification(tags=[])

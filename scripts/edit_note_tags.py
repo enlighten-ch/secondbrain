@@ -4,11 +4,26 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+try:
+    from dotenv import load_dotenv
+
+    from secondbrain_agent.llm import LLMProvider, OpenAICompatibleProvider
+    from secondbrain_agent.tags import has_non_english_text, sanitize_tag, sanitize_tags
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from dotenv import load_dotenv
+
+    from secondbrain_agent.llm import LLMProvider, OpenAICompatibleProvider
+    from secondbrain_agent.tags import has_non_english_text, sanitize_tag, sanitize_tags
 
 
 @dataclass(frozen=True)
@@ -17,6 +32,7 @@ class TagEdit:
     remove: tuple[str, ...] = ()
     rename: tuple[tuple[str, str], ...] = ()
     set_tags: tuple[str, ...] | None = None
+    sanitize: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,22 +66,23 @@ def render_note(frontmatter: dict[str, Any], body: str) -> str:
 
 
 def normalize_tag(tag: object) -> str:
-    value = str(tag).strip()
-    while value.startswith("#"):
-        value = value[1:].strip()
-    return value
+    return sanitize_tag(tag)
 
 
 def normalize_tags(value: object) -> tuple[str, ...]:
+    return tuple(sanitize_tags(value))
+
+
+def raw_tags(value: object) -> tuple[str, ...]:
     if value is None:
         return ()
     if isinstance(value, (list, tuple, set)):
-        return unique_tags(normalize_tag(item) for item in value)
+        return tuple(str(item).strip() for item in value if str(item).strip())
     if isinstance(value, str):
-        if "," in value:
-            return unique_tags(normalize_tag(item) for item in value.split(","))
-        return unique_tags([normalize_tag(value)])
-    return unique_tags([normalize_tag(value)])
+        values = value.split(",") if "," in value else [value]
+        return tuple(str(item).strip() for item in values if str(item).strip())
+    text = str(value).strip()
+    return (text,) if text else ()
 
 
 def unique_tags(tags: object) -> tuple[str, ...]:
@@ -99,11 +116,65 @@ def apply_tag_edit(existing: object, edit: TagEdit) -> tuple[str, ...]:
     return unique_tags(tags)
 
 
-def edit_note_tags(path: Path, edit: TagEdit, *, dry_run: bool = False) -> TagEditResult:
+def translate_tags_with_provider(tags: tuple[str, ...], provider: LLMProvider) -> tuple[str, ...]:
+    targets = [tag for tag in tags if has_non_english_text(tag)]
+    if not targets:
+        return tags
+    prompt = """\
+Translate these Obsidian tags to concise English slug tags.
+
+Rules:
+- Return JSON only.
+- Preserve the exact original strings as JSON object keys.
+- Values must be lowercase English ASCII tags.
+- Use only letters, numbers, hyphens, underscores, or / for nested tags.
+- Do not include a leading #.
+- Do not return tags made only of numbers.
+
+Tags:
+{tags_json}
+""".format(tags_json=json.dumps(targets, ensure_ascii=False, indent=2))
+    raw = provider.complete(prompt)
+    mapping = _parse_translation_mapping(raw)
+    translated = [mapping.get(tag, tag) for tag in tags]
+    return tuple(translated)
+
+
+def _parse_translation_mapping(raw: str) -> dict[str, str]:
+    data = json.loads(_strip_code_fence(raw))
+    if not isinstance(data, dict):
+        raise ValueError("LLM tag translation must return a JSON object")
+    return {
+        str(key): sanitize_tag(value)
+        for key, value in data.items()
+        if sanitize_tag(value)
+    }
+
+
+def _strip_code_fence(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+def edit_note_tags(
+    path: Path,
+    edit: TagEdit,
+    *,
+    dry_run: bool = False,
+    translator: LLMProvider | None = None,
+) -> TagEditResult:
     content = path.read_text(encoding="utf-8")
     frontmatter, body = split_frontmatter(content)
-    before = normalize_tags(frontmatter.get("tags"))
-    after = apply_tag_edit(before, edit)
+    before = raw_tags(frontmatter.get("tags"))
+    source_tags = translate_tags_with_provider(before, translator) if translator else before
+    after = apply_tag_edit(source_tags, edit)
     if before == after:
         return TagEditResult(status="skip", path=path, before=before, after=after, reason="no-change")
     if not dry_run:
@@ -127,6 +198,27 @@ def parse_rename(value: str) -> tuple[str, str]:
     if not source or not target:
         raise argparse.ArgumentTypeError("rename source and target must not be empty")
     return source, target
+
+
+def build_remote_provider(config_path: Path) -> LLMProvider:
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+    load_dotenv(dotenv_path=config_path.parent / ".env")
+    load_dotenv()
+    with config_path.open(encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+    llm_cfg = cfg.get("llm") or {}
+    provider = str(llm_cfg.get("provider", "")).lower()
+    if provider not in ("remote", "openai-compatible", "openai_compatible"):
+        raise ValueError("tag translation requires llm.provider: openai_compatible or remote")
+    return OpenAICompatibleProvider(
+        model=str(llm_cfg["model"]),
+        base_url=str(llm_cfg["base_url"]),
+        api_key=os.getenv("REMOTE_LLM_API_KEY"),
+        temperature=float(llm_cfg.get("temperature", 0.0)),
+        timeout_seconds=int(llm_cfg.get("timeout_seconds", 300)),
+        max_output_tokens=min(int(llm_cfg.get("max_output_tokens", 1024)), 512),
+    )
 
 
 def _format_tags(tags: tuple[str, ...]) -> str:
@@ -159,6 +251,22 @@ def main() -> int:
         action="store_true",
         help="Preview changes without writing files.",
     )
+    parser.add_argument(
+        "--sanitize",
+        action="store_true",
+        help="Rewrite existing tags using Obsidian-safe tag syntax.",
+    )
+    parser.add_argument(
+        "--translate-korean",
+        action="store_true",
+        help="Use the configured remote LLM to translate Korean/non-English tags to English.",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("config.yaml"),
+        help="Path to config.yaml used for --translate-korean.",
+    )
     args = parser.parse_args()
 
     edit = TagEdit(
@@ -166,15 +274,19 @@ def main() -> int:
         remove=normalize_tags(args.remove),
         rename=tuple(args.rename),
         set_tags=normalize_tags(args.set_tags) if args.set_tags is not None else None,
+        sanitize=args.sanitize,
     )
-    if not (edit.add or edit.remove or edit.rename or edit.set_tags is not None):
-        parser.error("at least one of --add, --remove, --rename, or --set is required")
+    if not (edit.add or edit.remove or edit.rename or edit.set_tags is not None or edit.sanitize):
+        if not args.translate_korean:
+            parser.error("at least one of --add, --remove, --rename, --set, --sanitize, or --translate-korean is required")
+
+    translator = build_remote_provider(args.config.expanduser()) if args.translate_korean else None
 
     notes = iter_notes(args.path.expanduser())
     updated = 0
     skipped = 0
     for note_path in notes:
-        result = edit_note_tags(note_path, edit, dry_run=args.dry_run)
+        result = edit_note_tags(note_path, edit, dry_run=args.dry_run, translator=translator)
         if result.status == "updated":
             updated += 1
             print(

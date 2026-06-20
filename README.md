@@ -193,9 +193,11 @@ To bulk edit frontmatter tags across notes, use:
 python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --add ai-chat-summary --dry-run
 python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --remove raw --rename ai-chat=ai-chat-summary
 python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --set ai-chat-summary --set knowledge
+python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --sanitize
+python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --translate-korean --config config.yaml --dry-run
 ```
 
-The tag helper edits YAML frontmatter `tags`, normalizes leading `#`, preserves tag order, removes duplicates, and supports `--add`, `--remove`, `--rename OLD=NEW`, `--set`, and `--dry-run`. Notes with no tag change print `reason=no-change`.
+The tag helper edits YAML frontmatter `tags`, normalizes leading `#`, preserves tag order, removes duplicates, and supports `--add`, `--remove`, `--rename OLD=NEW`, `--set`, `--sanitize`, `--translate-korean`, and `--dry-run`. Tags are stored as English lowercase Obsidian-safe values using ASCII letters, numbers, hyphens, underscores, and `/` for nested tags. `--translate-korean` uses the remote OpenAI-compatible LLM configured in `config.yaml` to convert Korean/non-English tags to English before saving. Notes with no tag change print `reason=no-change`.
 
 ### Scan for new exports
 

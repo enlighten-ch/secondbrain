@@ -129,6 +129,12 @@ class TestClassifierValidResponse:
         result = clf.classify(_make_conv())
         assert result.tags == ["python", "testing"]
 
+    def test_invalid_tags_are_sanitized(self):
+        provider = MockProvider(_valid_json(tags=["#AI Chat", "C++ Notes", "2026", "ai-chat"]))
+        clf = Classifier(provider)
+        result = clf.classify(_make_conv())
+        assert result.tags == ["ai-chat", "c-notes", "tag-2026"]
+
     def test_note_type_field(self):
         provider = MockProvider(_valid_json(note_type="how-to"))
         clf = Classifier(provider)
@@ -356,3 +362,10 @@ class TestClassifierPrompt:
         prompt = self._capture_prompt(clf, _make_conv())
         assert "how-to" in prompt
         assert "summary" in prompt
+
+    def test_prompt_mentions_tag_rules(self):
+        clf = Classifier(MockProvider(_valid_json()))
+        prompt = self._capture_prompt(clf, _make_conv())
+        assert "Tag rules:" in prompt
+        assert "English lowercase" in prompt
+        assert "leading #" in prompt
