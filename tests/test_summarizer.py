@@ -8,7 +8,12 @@ from pathlib import Path
 import pytest
 
 from secondbrain_agent.classifier import ClassificationResult
-from secondbrain_agent.llm import LLMProvider, OllamaProvider, OpenAIProvider
+from secondbrain_agent.llm import (
+    LLMProvider,
+    OllamaProvider,
+    OpenAICompatibleProvider,
+    OpenAIProvider,
+)
 from secondbrain_agent.models import Conversation, Message
 from secondbrain_agent.summarizer import (
     _build_prompt,
@@ -161,6 +166,54 @@ class TestOllamaProvider:
         assert '"model": "exaone3.5:7.8b"' in captured["body"]
         assert '"prompt": "summarize this"' in captured["body"]
         assert '"num_predict": 1024' in captured["body"]
+
+
+class TestOpenAICompatibleProvider:
+    def test_instantiation(self):
+        provider = OpenAICompatibleProvider(
+            model="remote-model",
+            base_url="http://llm.example.com/v1",
+        )
+        assert isinstance(provider, LLMProvider)
+
+    def test_complete_posts_to_chat_completions_endpoint(self, monkeypatch):
+        captured = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                return b'{"choices": [{"message": {"content": "remote summary"}}]}'
+
+        def fake_urlopen(req, timeout):
+            captured["url"] = req.full_url
+            captured["timeout"] = timeout
+            captured["body"] = req.data.decode("utf-8")
+            captured["headers"] = dict(req.header_items())
+            return FakeResponse()
+
+        monkeypatch.setattr("secondbrain_agent.llm.request.urlopen", fake_urlopen)
+        provider = OpenAICompatibleProvider(
+            model="remote-model",
+            base_url="http://llm.example.com/v1",
+            api_key="remote-key",
+            timeout_seconds=120,
+            max_output_tokens=512,
+        )
+
+        result = provider.complete("summarize this")
+
+        assert result == "remote summary"
+        assert captured["url"] == "http://llm.example.com/v1/chat/completions"
+        assert captured["timeout"] == 120
+        assert '"model": "remote-model"' in captured["body"]
+        assert '"content": "summarize this"' in captured["body"]
+        assert '"max_tokens": 512' in captured["body"]
+        assert captured["headers"]["Authorization"] == "Bearer remote-key"
 
 
 # ---------------------------------------------------------------------------

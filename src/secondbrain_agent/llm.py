@@ -14,6 +14,8 @@ DEFAULT_PROVIDER = "ollama"
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_MODEL = "exaone3.5:7.8b"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_REMOTE_BASE_URL = "http://localhost:8000/v1"
+DEFAULT_REMOTE_MODEL = "exaone3.5:7.8b"
 DEFAULT_MAX_OUTPUT_TOKENS = 1024
 DEFAULT_TIMEOUT_SECONDS = 300
 
@@ -48,6 +50,49 @@ class OpenAIProvider(LLMProvider):
             max_tokens=self._max_output_tokens,
         )
         return response.choices[0].message.content
+
+
+class OpenAICompatibleProvider(LLMProvider):
+    """Remote OpenAI-compatible chat-completions provider."""
+
+    def __init__(
+        self,
+        model: str = DEFAULT_REMOTE_MODEL,
+        base_url: str = DEFAULT_REMOTE_BASE_URL,
+        api_key: str | None = None,
+        timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    ) -> None:
+        self._model = model
+        self._base_url = base_url.rstrip("/")
+        self._api_key = api_key
+        self._timeout_seconds = timeout_seconds
+        self._max_output_tokens = max_output_tokens
+
+    def complete(self, prompt: str) -> str:
+        payload = {
+            "model": self._model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": self._max_output_tokens,
+        }
+        body = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        req = request.Request(
+            f"{self._base_url}/chat/completions",
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        with request.urlopen(req, timeout=self._timeout_seconds) as resp:
+            raw = resp.read().decode("utf-8")
+        data = json.loads(raw)
+        choices = data.get("choices", [])
+        if not choices:
+            return ""
+        message = choices[0].get("message", {})
+        return str(message.get("content", ""))
 
 
 class OllamaProvider(LLMProvider):

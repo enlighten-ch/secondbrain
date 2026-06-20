@@ -23,9 +23,12 @@ from secondbrain_agent.llm import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OPENAI_MODEL,
     DEFAULT_PROVIDER,
+    DEFAULT_REMOTE_BASE_URL,
+    DEFAULT_REMOTE_MODEL,
     DEFAULT_TIMEOUT_SECONDS,
     LLMProvider,
     OllamaProvider,
+    OpenAICompatibleProvider,
     OpenAIProvider,
 )
 from secondbrain_agent.manifest import ImportManifest
@@ -148,6 +151,12 @@ def _llm_model_name(cfg: dict) -> str:
     provider_name = _llm_provider_name(cfg)
     if provider_name == "openai":
         return str(llm_cfg.get("model", DEFAULT_OPENAI_MODEL))
+    if provider_name in ("remote", "openai-compatible", "openai_compatible"):
+        return str(
+            llm_cfg.get("model")
+            or os.environ.get("REMOTE_LLM_MODEL")
+            or DEFAULT_REMOTE_MODEL
+        )
     return str(llm_cfg.get("model", DEFAULT_OLLAMA_MODEL))
 
 
@@ -179,6 +188,31 @@ def _build_llm_provider(cfg: dict) -> LLMProvider:
             base_url=str(llm_cfg.get("base_url", DEFAULT_OLLAMA_BASE_URL)),
             temperature=_parse_float(llm_cfg.get("temperature"), 0.2),
             num_ctx=_parse_int(llm_cfg.get("num_ctx"), 4096),
+            timeout_seconds=_parse_int(
+                llm_cfg.get("timeout_seconds"),
+                DEFAULT_TIMEOUT_SECONDS,
+            ),
+            max_output_tokens=max_output_tokens,
+        )
+
+    if provider_name in ("remote", "openai-compatible", "openai_compatible"):
+        api_key = (
+            os.environ.get("REMOTE_LLM_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or None
+        )
+        return OpenAICompatibleProvider(
+            model=str(
+                llm_cfg.get("model")
+                or os.environ.get("REMOTE_LLM_MODEL")
+                or DEFAULT_REMOTE_MODEL
+            ),
+            base_url=str(
+                llm_cfg.get("base_url")
+                or os.environ.get("REMOTE_LLM_BASE_URL")
+                or DEFAULT_REMOTE_BASE_URL
+            ),
+            api_key=api_key,
             timeout_seconds=_parse_int(
                 llm_cfg.get("timeout_seconds"),
                 DEFAULT_TIMEOUT_SECONDS,

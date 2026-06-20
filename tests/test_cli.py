@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, patch
 import yaml
 from click.testing import CliRunner
 
-from secondbrain_agent.cli import main
+from secondbrain_agent.cli import _build_llm_provider, _llm_model_name, main
+from secondbrain_agent.llm import OpenAICompatibleProvider
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -192,6 +193,42 @@ class TestScan:
         result = CliRunner().invoke(main, ["--config", str(config_path), "scan"])
         assert result.exit_code != 0
         assert "not found" in result.output
+
+
+class TestRemoteLLMConfig:
+    def test_remote_provider_builds_openai_compatible_provider(self, monkeypatch):
+        monkeypatch.setenv("REMOTE_LLM_API_KEY", "test-remote-key")
+        cfg = {
+            "llm": {
+                "provider": "remote",
+                "base_url": "http://llm.example.com/v1",
+                "model": "remote-model",
+                "timeout_seconds": 120,
+                "max_output_tokens": 512,
+            }
+        }
+
+        provider = _build_llm_provider(cfg)
+
+        assert isinstance(provider, OpenAICompatibleProvider)
+        assert provider._base_url == "http://llm.example.com/v1"
+        assert provider._model == "remote-model"
+        assert provider._api_key == "test-remote-key"
+        assert provider._timeout_seconds == 120
+        assert provider._max_output_tokens == 512
+
+    def test_remote_provider_can_read_base_url_and_model_from_env(self, monkeypatch):
+        monkeypatch.setenv("REMOTE_LLM_BASE_URL", "http://env-llm.example.com/v1")
+        monkeypatch.setenv("REMOTE_LLM_MODEL", "env-model")
+
+        provider = _build_llm_provider({"llm": {"provider": "remote"}})
+
+        assert isinstance(provider, OpenAICompatibleProvider)
+        assert provider._base_url == "http://env-llm.example.com/v1"
+        assert provider._model == "env-model"
+
+    def test_remote_model_name_uses_remote_model_default(self):
+        assert _llm_model_name({"llm": {"provider": "remote"}}) == "exaone3.5:7.8b"
 
     def test_missing_config_file(self, tmp_path):
         result = CliRunner().invoke(main, ["--config", str(tmp_path / "missing.yaml"), "scan"])

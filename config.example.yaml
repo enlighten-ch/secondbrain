@@ -16,20 +16,22 @@ importer:
   manifest_path: "./imports/.manifest.json"
 
 llm:
-  # Provider to use for summarization: "ollama" or "openai"
-  provider: "ollama"
-  # Ollama server URL for local models
-  base_url: "http://localhost:11434"
-  # Local EXAONE model name
+  # Provider to use: "remote" for OpenAI-compatible remote servers,
+  # "ollama" for Ollama /api/generate, or "openai" for OpenAI API.
+  provider: "remote"
+  # Remote OpenAI-compatible server URL. Can also be set via REMOTE_LLM_BASE_URL.
+  # Examples: "http://192.168.0.10:8000/v1", "https://llm.example.com/v1"
+  base_url: "http://localhost:8000/v1"
+  # Remote model name. Can also be set via REMOTE_LLM_MODEL.
   model: "exaone3.5:7.8b"
-  # Sampling temperature for Ollama
-  temperature: 0.2
-  # Ollama context window
-  num_ctx: 4096
-  # HTTP timeout for local model generation
+  # HTTP timeout for remote generation
   timeout_seconds: 300
   # Maximum generated tokens for summary generation
   max_output_tokens: 1024
+
+  # Ollama-specific options, used only when provider: "ollama"
+  temperature: 0.2
+  num_ctx: 4096
 
 privacy:
   # When true, conversations flagged as sensitive are skipped and routed to Needs_Review

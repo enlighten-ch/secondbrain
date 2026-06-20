@@ -351,3 +351,31 @@ Started: Sun May 31 10:44:01 PM KST 2026
   - `status: processed` on raw notes is now the idempotency gate for processing
   - Existing dirty files made committing unsafe without accidentally bundling unrelated user changes
 ---
+
+## 2026-06-20 - S025
+- Added explicit remote LLM support:
+  - Implemented `OpenAICompatibleProvider` in `src/secondbrain_agent/llm.py`
+  - Provider calls remote OpenAI-compatible `/v1/chat/completions` endpoints
+  - Optional bearer token is read from `REMOTE_LLM_API_KEY` or `OPENAI_API_KEY`; no API keys are hardcoded
+  - Remote endpoint/model can be configured in `config.yaml` or via `REMOTE_LLM_BASE_URL` / `REMOTE_LLM_MODEL`
+- Updated CLI LLM provider selection:
+  - Added `llm.provider: remote`
+  - Accepted aliases: `remote`, `openai-compatible`, `openai_compatible`
+  - Existing `ollama` and `openai` providers remain supported
+- Updated config and docs:
+  - `config.example.yaml` now documents remote-first LLM setup
+  - `.env.example` documents `REMOTE_LLM_BASE_URL`, `REMOTE_LLM_MODEL`, and `REMOTE_LLM_API_KEY`
+  - `README.md` explains remote LLM setup and clarifies that `--dry-run` never calls the LLM
+  - Local ignored `config.yaml` was updated to use `provider: remote`
+- Added tests:
+  - `OpenAICompatibleProvider` request/response behavior
+  - CLI remote provider construction from config
+  - CLI remote provider construction from environment variables
+- Tests run:
+  - `pytest tests/test_summarizer.py tests/test_cli.py` — 109 passed
+  - `pytest` — 542 passed
+- **Learnings for future iterations:**
+  - Treat remote OpenAI-compatible servers separately from official OpenAI because they need `base_url` but often do not need an API key
+  - Keep API keys in environment variables only; config files should describe endpoint/model, not secrets
+  - `process --dry-run` is still safe for remote setups because provider construction and LLM calls are skipped in dry-run mode
+---

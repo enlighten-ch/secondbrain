@@ -24,7 +24,7 @@ Import AI conversations (ChatGPT, Claude) into your Obsidian vault as structured
 
 - Python 3.11+
 - An Obsidian vault
-- Ollama with `exaone3.5:7.8b` installed for local summarization, or an OpenAI API key if you switch `llm.provider` to `openai`
+- A remote OpenAI-compatible LLM endpoint, remote Ollama endpoint, local Ollama, or OpenAI API key depending on `llm.provider`
 
 ### Install
 
@@ -39,7 +39,26 @@ cp config.example.yaml config.yaml
 cp .env.example .env
 ```
 
-Edit `config.yaml` to point at your Obsidian vault and imports directory. The default processor is local Ollama using `exaone3.5:7.8b`, so no cloud API key is required unless you change `llm.provider` to `openai`; in that case, edit `.env` and add `OPENAI_API_KEY`.
+Edit `config.yaml` to point at your Obsidian vault and imports directory. The default processor is `llm.provider: remote`, which calls an OpenAI-compatible `/v1/chat/completions` endpoint. Set `llm.base_url` directly or export `REMOTE_LLM_BASE_URL`. If the remote endpoint requires a token, set `REMOTE_LLM_API_KEY` in `.env` or the shell environment.
+
+Example remote LLM config:
+
+```yaml
+llm:
+  provider: "remote"
+  base_url: "http://192.168.0.10:8000/v1"
+  model: "exaone3.5:7.8b"
+  timeout_seconds: 300
+  max_output_tokens: 1024
+```
+
+Environment alternative:
+
+```bash
+export REMOTE_LLM_BASE_URL="http://192.168.0.10:8000/v1"
+export REMOTE_LLM_MODEL="exaone3.5:7.8b"
+export REMOTE_LLM_API_KEY="..."  # only if required by the server
+```
 
 ---
 
@@ -107,7 +126,7 @@ Edit `config.yaml` to point at your Obsidian vault and imports directory. The de
 
 ## Processing and Summarization
 
-The `process` command reads Markdown raw chat notes from `obsidian.raw_notes_dir`, selects notes with `type: ai-chat-raw` and `status: unprocessed`, calls the configured LLM provider to generate summaries, action items, and classifications, then writes summary notes to `obsidian.summary_notes_dir`. By default, the LLM provider is local Ollama with `exaone3.5:7.8b`.
+The `process` command reads Markdown raw chat notes from `obsidian.raw_notes_dir`, selects notes with `type: ai-chat-raw` and `status: unprocessed`, calls the configured LLM provider to generate summaries, action items, and classifications, then writes summary notes to `obsidian.summary_notes_dir`. With `llm.provider: remote`, the actual LLM call goes to the configured remote OpenAI-compatible endpoint. `--dry-run` never calls the LLM.
 
 Recommended vault layout:
 
