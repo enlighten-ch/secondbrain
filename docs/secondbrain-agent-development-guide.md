@@ -23,6 +23,7 @@ tags:
 - raw note를 LLM으로 요약하여 summary note 생성
 - action item, tags, project, area, permanent candidate 정보를 추출
 - summary note를 기존 Project/Area note와 연결
+- Project와 Area를 배타적 분류가 아니라 독립적인 지식 분류 축으로 취급
 - 애매한 domain/category 판단은 Claude API로 escalation
 - 새 category는 바로 생성하지 않고 candidate note로 제안
 - 사용자의 approve/reject/correct feedback을 누적하여 분류 성능과 정책을 점진적으로 개선
@@ -222,19 +223,38 @@ secondbrain-agent classify-notes --limit 20 --dry-run
 secondbrain-agent classify-notes --limit 20
 ```
 
+Project와 Area는 서로 대체 관계가 아니다.
+
+```text
+Project
+= 현재 진행 중인 outcome, workstream, deliverable
+
+Area
+= 지속적으로 관리하는 관심사, 책임 영역, 지식 domain
+```
+
+따라서 하나의 summary note는 동시에 다음처럼 연결될 수 있다.
+
+```yaml
+project_links:
+  - "[[10_Projects/secondbrain]]"
+area_links:
+  - "[[20_Areas/Knowledge Management]]"
+```
+
 초기 정책:
 
 ```text
-remote LLM confidence >= 0.82
-→ 기존 Project/Area 자동 링크
+remote LLM confidence >= 0.82 on both available axes
+→ 기존 Project와 Area 자동 링크
 
-0.45 <= remote confidence < 0.82
-→ Claude API escalation
+한 축만 high confidence이거나 confidence가 애매함
+→ Claude API escalation으로 다른 축 보완
 
-Claude도 기존 domain과 high confidence 매칭
-→ 자동 링크
+Claude도 기존 domain과 Project/Area 양쪽 high confidence 매칭
+→ 기존 Project와 Area 자동 링크
 
-Claude가 새 domain 필요 판단
+Claude가 어느 한 축에서 새 domain 필요 판단
 → 공식 생성하지 않고 category candidate note 생성
 
 둘 다 애매함
@@ -568,4 +588,3 @@ Obsidian Graph:
 - [ ] API key는 `.env` 또는 shell env에만 저장
 - [ ] 대화나 commit에 노출된 key는 재발급
 - [ ] sensitive raw chat은 Needs_Review로 보냄
-

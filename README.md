@@ -189,16 +189,16 @@ Checks `importer.imports_dir` for unrecognized or unimported export files.
 
 ## Project/Area Linking and Category Feedback
 
-The classification workflow turns summary notes into Obsidian KG nodes by linking them to existing Project and Area notes. Raw chat notes keep their source links but are excluded from KG classification targets by default.
+The classification workflow turns summary notes into Obsidian KG nodes by linking them to existing Project and Area notes. Project and Area are independent axes: a single note can belong to both an active Project and an ongoing Area at the same time. Raw chat notes keep their source links but are excluded from KG classification targets by default.
 
 Initial policy:
 
 ```text
-remote confidence >= 0.82      -> auto-link existing Project/Area
-0.45 <= remote confidence < .82 -> escalate to Claude
-Claude high confidence          -> auto-link existing Project/Area
-Claude proposes new domain      -> write category candidate
-still ambiguous                 -> classification_status: needs_review
+remote confidence >= 0.82 on both available axes -> auto-link existing Project and Area
+only one axis is confident, or confidence is mixed -> escalate to Claude
+Claude high confidence on both axes                -> auto-link existing Project and Area
+Claude proposes new domain for either axis         -> write category candidate
+still ambiguous                                    -> classification_status: needs_review
 ```
 
 Claude API keys must be provided through environment variables, not committed config. Claude model and timeout settings stay in `config.yaml`.

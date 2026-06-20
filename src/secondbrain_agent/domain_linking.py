@@ -241,18 +241,29 @@ def classify_note(
         feedback_context=feedback_context,
     )
     top_primary = _top_existing_match(primary, catalog)
-    if top_primary and top_primary.confidence >= remote_auto_link:
+    primary_confident = _validated_matches(
+        primary.matches,
+        catalog,
+        min_confidence=remote_auto_link,
+    )
+    if primary_confident and (
+        _has_all_available_axes(primary_confident, catalog) or claude_provider is None
+    ):
         return LinkDecision(
             status="linked",
             method="remote_auto",
-            confidence=top_primary.confidence,
-            matches=_validated_matches(primary.matches, catalog),
+            confidence=max(m.confidence for m in primary_confident),
+            matches=primary_confident,
             rationale=primary.rationale,
         )
 
     should_escalate = (
         claude_provider is not None
-        and (top_primary is None or top_primary.confidence >= remote_escalate_min)
+        and (
+            top_primary is None
+            or top_primary.confidence >= remote_escalate_min
+            or bool(primary_confident)
+        )
     )
     if should_escalate:
         escalated = _ask_classifier(
@@ -263,12 +274,17 @@ def classify_note(
             feedback_context=feedback_context,
         )
         top_claude = _top_existing_match(escalated, catalog)
-        if top_claude and top_claude.confidence >= claude_auto_link:
+        claude_confident = _validated_matches(
+            escalated.matches,
+            catalog,
+            min_confidence=claude_auto_link,
+        )
+        if claude_confident and _has_all_available_axes(claude_confident, catalog):
             return LinkDecision(
                 status="linked",
                 method="claude_escalated",
-                confidence=top_claude.confidence,
-                matches=_validated_matches(escalated.matches, catalog),
+                confidence=max(m.confidence for m in claude_confident),
+                matches=claude_confident,
                 new_categories=escalated.new_categories,
                 rationale=escalated.rationale,
             )
@@ -280,7 +296,7 @@ def classify_note(
                 status="candidate",
                 method="claude_category_proposal",
                 confidence=max(p.confidence for p in strong_new),
-                matches=_validated_matches(escalated.matches, catalog),
+                matches=claude_confident,
                 new_categories=strong_new,
                 rationale=escalated.rationale,
             )
@@ -288,7 +304,7 @@ def classify_note(
             status="needs_review",
             method="claude_escalated",
             confidence=top_claude.confidence if top_claude else 0.0,
-            matches=_validated_matches(escalated.matches, catalog),
+            matches=claude_confident,
             new_categories=escalated.new_categories,
             rationale=escalated.rationale or "Claude escalation did not produce a confident decision.",
         )
@@ -331,14 +347,22 @@ def _classification_prompt(
     domains_json = json.dumps(_json_safe(domains), ensure_ascii=False, indent=2)
     note_payload_json = json.dumps(_json_safe(note_payload), ensure_ascii=False, indent=2)
     return f"""\
-You classify Obsidian summary notes into existing Projects and Areas.
+You classify Obsidian summary notes along two independent axes: Projects and Areas.
 
 MODE: {mode}
 
 Rules:
 - Prefer existing domains when they fit the note.
+- Projects and Areas are not mutually exclusive. A note can and often should
+  belong to both a Project and an Area at the same time.
+- Treat Projects as active outcomes or workstreams.
+- Treat Areas as ongoing responsibility, interest, or knowledge domains.
+- Evaluate the Project axis and Area axis independently.
+- Return the best existing Project matches and the best existing Area matches
+  when both axes apply.
 - Only return existing domain titles in "matches".
-- Use "new_categories" only when the existing domains are insufficient.
+- Use "new_categories" only when the existing domains are insufficient for
+  that specific axis.
 - Return JSON only. Do not include markdown fences unless unavoidable.
 - Confidence must be between 0.0 and 1.0.
 
@@ -439,11 +463,30 @@ def _top_existing_match(decision: LinkDecision, catalog: DomainCatalog) -> Domai
     return max(valid, key=lambda m: m.confidence, default=None)
 
 
-def _validated_matches(matches: list[DomainMatch], catalog: DomainCatalog) -> list[DomainMatch]:
+def _available_axes(catalog: DomainCatalog) -> set[str]:
+    return {domain.kind for domain in catalog.domains if domain.kind in ("project", "area")}
+
+
+def _has_all_available_axes(matches: list[DomainMatch], catalog: DomainCatalog) -> bool:
+    available = _available_axes(catalog)
+    if not available:
+        return False
+    matched = {match.kind for match in matches}
+    return available.issubset(matched)
+
+
+def _validated_matches(
+    matches: list[DomainMatch],
+    catalog: DomainCatalog,
+    *,
+    min_confidence: float | None = None,
+) -> list[DomainMatch]:
     return [
         match
         for match in matches
-        if match.kind in ("project", "area") and catalog.find(match.title, match.kind)
+        if match.kind in ("project", "area")
+        and catalog.find(match.title, match.kind)
+        and (min_confidence is None or match.confidence >= min_confidence)
     ]
 
 

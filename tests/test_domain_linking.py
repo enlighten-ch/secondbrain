@@ -108,6 +108,61 @@ def test_classify_note_auto_links_existing_domains(tmp_path: Path) -> None:
     assert "[[20_Areas/Knowledge Management]]" in body
 
 
+def test_classify_note_escalates_when_only_one_axis_is_confident(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
+    _write_note(vault / "20_Areas" / "Knowledge Management.md", {"title": "Knowledge Management"})
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
+        {"type": "ai-chat-summary", "title": "Secondbrain KG"},
+        "# Secondbrain KG\n\nBody",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+    remote = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.91,
+                    "rationale": "Project axis is clear.",
+                }
+            ],
+            "new_categories": [],
+            "rationale": "Only one axis found.",
+        }
+    )
+    claude = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.93,
+                    "rationale": "Active workstream.",
+                },
+                {
+                    "kind": "area",
+                    "title": "Knowledge Management",
+                    "confidence": 0.9,
+                    "rationale": "Knowledge graph domain.",
+                },
+            ],
+            "new_categories": [],
+            "rationale": "Projects and Areas are independent axes.",
+        }
+    )
+
+    decision = classify_note(summary, catalog, remote, claude_provider=claude)
+
+    assert decision.status == "linked"
+    assert decision.method == "claude_escalated"
+    assert {match.kind for match in decision.matches} == {"project", "area"}
+    assert len(remote.prompts) == 1
+    assert len(claude.prompts) == 1
+    assert "Projects and Areas are not mutually exclusive" in remote.prompts[0]
+
+
 def test_classify_note_handles_yaml_datetime_frontmatter(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
