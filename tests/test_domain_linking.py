@@ -188,6 +188,8 @@ def test_classify_note_escalates_when_only_one_axis_is_confident(tmp_path: Path)
     assert len(remote.prompts) == 1
     assert len(claude.prompts) == 1
     assert "Classification axes are not mutually exclusive" in remote.prompts[0]
+    assert "Return exactly one best result for each configured axis" in remote.prompts[0]
+    assert "classify both axes for every" in remote.prompts[0]
     assert '"candidate_field": "candidate_project"' in remote.prompts[0]
 
 
@@ -227,7 +229,7 @@ def test_classify_note_handles_yaml_datetime_frontmatter(tmp_path: Path) -> None
     assert "2026-06-20T12:00:00+00:00" in provider.prompts[0]
 
 
-def test_claude_new_category_writes_candidate_and_apply_feedback_approves(tmp_path: Path) -> None:
+def test_claude_high_confidence_new_categories_auto_create_domains_and_link(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     summary = _write_note(
         vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
@@ -243,12 +245,70 @@ def test_claude_new_category_writes_candidate_and_apply_feedback_approves(tmp_pa
                 {
                     "kind": "project",
                     "title": "Remote LLM Infrastructure",
-                    "confidence": 0.9,
+                    "confidence": 0.92,
                     "rationale": "Repeated infrastructure domain.",
+                    "suggested_parent": "",
+                },
+                {
+                    "kind": "area",
+                    "title": "AI Operations",
+                    "confidence": 0.91,
+                    "rationale": "Ongoing operational knowledge domain.",
                     "suggested_parent": "",
                 }
             ],
-            "rationale": "Needs a new project candidate.",
+            "rationale": "Needs new domains on both axes.",
+        }
+    )
+
+    decision = classify_note(
+        summary,
+        catalog,
+        remote,
+        claude_provider=claude,
+        remote_escalate_min=0.0,
+    )
+    links = apply_link_decision(summary, decision, catalog, vault_path=vault)
+
+    summary_fm, body = read_note(summary)
+
+    assert decision.status == "linked"
+    assert decision.method == "claude_auto_new_category"
+    assert links == [
+        "[[10_Projects/Remote-LLM-Infrastructure]]",
+        "[[20_Areas/AI-Operations]]",
+    ]
+    assert (vault / "10_Projects" / "Remote-LLM-Infrastructure.md").exists()
+    assert (vault / "20_Areas" / "AI-Operations.md").exists()
+    assert summary_fm["classification_status"] == "linked"
+    assert summary_fm["project_links"] == ["[[10_Projects/Remote-LLM-Infrastructure]]"]
+    assert summary_fm["area_links"] == ["[[20_Areas/AI-Operations]]"]
+    assert "### Projects" in body
+    assert "[[20_Areas/AI-Operations]]" in body
+
+
+def test_claude_medium_confidence_new_category_writes_candidate_and_apply_feedback_approves(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
+        {"type": "ai-chat-summary", "title": "Remote LLM setup"},
+        "# Remote LLM setup\n\nBody",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+    remote = FakeProvider({"matches": [], "new_categories": [], "rationale": "Unsure."})
+    claude = FakeProvider(
+        {
+            "matches": [],
+            "new_categories": [
+                {
+                    "kind": "project",
+                    "title": "Remote LLM Infrastructure",
+                    "confidence": 0.8,
+                    "rationale": "Possible infrastructure domain.",
+                    "suggested_parent": "",
+                }
+            ],
+            "rationale": "Possible new project candidate.",
         }
     )
 

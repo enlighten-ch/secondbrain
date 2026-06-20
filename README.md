@@ -216,7 +216,8 @@ Initial policy:
 remote confidence >= 0.82 on both available axes -> auto-link existing Project and Area
 only one axis is confident, or confidence is mixed -> escalate to Claude
 Claude high confidence on both axes                -> auto-link existing Project and Area
-Claude proposes new domain for either axis         -> write category candidate
+Claude high confidence new domain on all axes      -> create domain notes and link immediately
+Claude medium confidence new domain                -> write category candidate
 still ambiguous                                    -> classification_status: needs_review
 ```
 
@@ -249,7 +250,7 @@ classification_confidence: 0.91
 
 ### Review category candidates
 
-Claude can propose new categories, but they are written as pending candidate notes first:
+Claude can propose new categories. High-confidence proposals that cover all configured axes are created and linked immediately. Medium-confidence proposals are written as pending candidate notes first:
 
 ```text
 00_Inbox/Category_Candidates/

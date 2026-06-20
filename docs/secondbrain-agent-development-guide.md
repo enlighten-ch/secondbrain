@@ -25,7 +25,7 @@ tags:
 - summary note를 기존 Project/Area note와 연결
 - Project와 Area를 배타적 분류가 아니라 독립적인 지식 분류 축으로 취급
 - 애매한 domain/category 판단은 Claude API로 escalation
-- 새 category는 바로 생성하지 않고 candidate note로 제안
+- high-confidence 새 category는 즉시 공식 Project/Area로 생성하고, medium-confidence 새 category는 candidate note로 제안
 - 사용자의 approve/reject/correct feedback을 누적하여 분류 성능과 정책을 점진적으로 개선
 
 ## 2. 전체 구조
@@ -279,8 +279,11 @@ remote LLM confidence >= 0.82 on both available axes
 Claude도 기존 domain과 Project/Area 양쪽 high confidence 매칭
 → 기존 Project와 Area 자동 링크
 
-Claude가 어느 한 축에서 새 domain 필요 판단
-→ 공식 생성하지 않고 category candidate note 생성
+Claude가 Project/Area 양쪽을 high confidence existing/new domain으로 판단
+→ 기존 domain은 링크하고, 새 domain은 공식 Project/Area note로 생성 후 즉시 링크
+
+Claude가 medium confidence 새 domain 필요 판단
+→ category candidate note 생성
 
 둘 다 애매함
 → classification_status: needs_review
@@ -302,7 +305,7 @@ classification_confidence: 0.91
 
 ### 5.4 Review Categories
 
-Claude가 제안한 새 category candidate를 Obsidian에서 검토하기 쉽게 dashboard를 만든다.
+Claude가 medium-confidence로 제안한 새 category candidate를 Obsidian에서 검토하기 쉽게 dashboard를 만든다.
 
 ```bash
 secondbrain-agent review-categories
@@ -608,7 +611,7 @@ Obsidian Graph:
 
 - [ ] raw note는 graph filter에서 제외
 - [ ] summary note와 Project/Area link 중심으로 KG 확인
-- [ ] candidate는 승인 전까지 공식 Project/Area로 보지 않기
+- [ ] medium-confidence candidate는 승인 전까지 공식 Project/Area로 보지 않기
 
 보안:
 

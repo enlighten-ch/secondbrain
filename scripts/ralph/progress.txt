@@ -590,3 +590,26 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Startup config visibility should be command scoped; full config dumps make terminal output noisy and risk exposing irrelevant operational details
 ---
+
+## 2026-06-20 - S036
+- Tightened classification prompting:
+  - Prompt now explicitly says to evaluate every configured axis independently
+  - Prompt now requires one best result per configured axis whenever possible
+  - Standard Project and Area axes are both expected for every summary note
+  - If no existing domain fits an axis, the model should return a new category for that axis instead of omitting the axis
+- Fixed high-confidence new category handling:
+  - High-confidence new categories at or above the auto-link threshold now produce official domain notes and links immediately
+  - Summary notes are written with `classification_status: linked` for these cases
+  - Medium-confidence new categories remain pending category candidates for user review
+  - Empty catalogs now still retain legacy Project/Area axes so a new vault can classify both axes
+- Checked current Obsidian classified summaries:
+  - Found existing summaries where `classification_confidence: 0.92` still had `classification_status: candidate`, confirming the failure mode
+  - The code now prevents that outcome for future classifications
+- Updated docs:
+  - README and Obsidian development guide now distinguish high-confidence auto-create from medium-confidence candidates
+- Tests run:
+  - `pytest tests/test_domain_linking.py tests/test_cli.py::TestClassificationCommands` — 14 passed
+  - `pytest` — 558 passed
+- **Learnings for future iterations:**
+  - Candidate creation must be bounded to review-level confidence only; auto-level confidence should update the KG directly and mark the source summary linked
+---

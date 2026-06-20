@@ -352,14 +352,23 @@ def classify_note(
         catalog,
         min_confidence=remote_auto_link,
     )
-    if primary_confident and (
-        _has_all_available_axes(primary_confident, catalog, resolved_axes) or claude_provider is None
+    primary_auto_new = [
+        p for p in primary.new_categories if p.confidence >= remote_auto_link
+    ]
+    if (primary_confident or primary_auto_new) and _has_all_configured_axes(
+        primary_confident,
+        primary_auto_new,
+        resolved_axes,
     ):
         return LinkDecision(
             status="linked",
-            method="remote_auto",
-            confidence=max(m.confidence for m in primary_confident),
+            method="remote_auto_new_category" if primary_auto_new else "remote_auto",
+            confidence=max(
+                [m.confidence for m in primary_confident]
+                + [p.confidence for p in primary_auto_new]
+            ),
             matches=primary_confident,
+            new_categories=primary_auto_new,
             rationale=primary.rationale,
         )
 
@@ -386,17 +395,29 @@ def classify_note(
             catalog,
             min_confidence=claude_auto_link,
         )
-        if claude_confident and _has_all_available_axes(claude_confident, catalog, resolved_axes):
+        claude_auto_new = [
+            p for p in escalated.new_categories if p.confidence >= claude_auto_link
+        ]
+        if (claude_confident or claude_auto_new) and _has_all_configured_axes(
+            claude_confident,
+            claude_auto_new,
+            resolved_axes,
+        ):
             return LinkDecision(
                 status="linked",
-                method="claude_escalated",
-                confidence=max(m.confidence for m in claude_confident),
+                method="claude_auto_new_category" if claude_auto_new else "claude_escalated",
+                confidence=max(
+                    [m.confidence for m in claude_confident]
+                    + [p.confidence for p in claude_auto_new]
+                ),
                 matches=claude_confident,
-                new_categories=escalated.new_categories,
+                new_categories=claude_auto_new,
                 rationale=escalated.rationale,
             )
         strong_new = [
-            p for p in escalated.new_categories if p.confidence >= claude_candidate
+            p
+            for p in escalated.new_categories
+            if claude_candidate <= p.confidence < claude_auto_link
         ]
         if strong_new:
             return LinkDecision(
@@ -466,8 +487,15 @@ Rules:
 - Prefer existing domains when they fit the note.
 - Classification axes are not mutually exclusive. A note can and often should
   belong to multiple axes at the same time.
-- Evaluate each configured axis independently.
-- Return the best existing matches for every configured axis that applies.
+- Evaluate every configured axis independently. Do not stop after classifying
+  only one axis.
+- Return exactly one best result for each configured axis whenever possible:
+  either an existing domain in "matches" or a new domain in "new_categories".
+- For the standard "project" and "area" axes, classify both axes for every
+  summary note. A Project and an Area answer are both expected.
+- If an axis has no good existing domain, return a "new_categories" item for
+  that axis with the best title and calibrated confidence instead of omitting
+  the axis.
 - Only return existing domain titles in "matches".
 - Use "new_categories" only when the existing domains are insufficient for
   that specific axis.
@@ -575,6 +603,8 @@ def _top_existing_match(decision: LinkDecision, catalog: DomainCatalog) -> Domai
 
 def _axes_from_catalog(catalog: DomainCatalog) -> list[ClassificationAxis]:
     keys = sorted({domain.kind for domain in catalog.domains})
+    if not keys:
+        return legacy_axes()
     if set(keys).issubset({"project", "area"}):
         legacy = {axis.key: axis for axis in legacy_axes()}
         return [legacy[key] for key in ("project", "area") if key in keys]
@@ -614,6 +644,19 @@ def _has_all_available_axes(
     return available.issubset(matched)
 
 
+def _has_all_configured_axes(
+    matches: list[DomainMatch],
+    proposals: list[CategoryProposal],
+    axes: Iterable[ClassificationAxis],
+) -> bool:
+    required = {axis.key for axis in axes}
+    if not required:
+        return False
+    covered = {match.kind for match in matches}
+    covered.update(proposal.kind for proposal in proposals)
+    return required.issubset(covered)
+
+
 def _validated_matches(
     matches: list[DomainMatch],
     catalog: DomainCatalog,
@@ -634,15 +677,35 @@ def apply_link_decision(
     catalog: DomainCatalog,
     *,
     axes: Iterable[ClassificationAxis] | None = None,
+    vault_path: Path | None = None,
     dry_run: bool = False,
 ) -> list[str]:
     resolved_axes = list(axes) if axes is not None else _axes_from_catalog(catalog)
     axis_map = _axis_by_key(resolved_axes)
-    links = []
+    resolved_vault_path = vault_path or _catalog_vault_path(catalog)
+    link_axis_pairs: list[tuple[str, str]] = []
     for match in _validated_matches(decision.matches, catalog):
         domain = catalog.find(match.title, match.kind)
         if domain:
-            links.append(domain.wikilink)
+            link_axis_pairs.append((match.kind, domain.wikilink))
+
+    if decision.status == "linked":
+        for proposal in decision.new_categories:
+            axis = axis_map.get(proposal.kind)
+            if axis is None:
+                continue
+            link = _ensure_domain_for_proposal(
+                proposal,
+                axis,
+                catalog,
+                note_path=note_path,
+                vault_path=resolved_vault_path,
+                dry_run=dry_run,
+            )
+            if link:
+                link_axis_pairs.append((axis.key, link))
+
+    links = [link for _, link in link_axis_pairs]
 
     if dry_run:
         return links
@@ -652,8 +715,8 @@ def apply_link_decision(
     for axis in resolved_axes:
         axis_links = [
             link
-            for link in links
-            if _link_kind(link, catalog) == axis.key
+            for kind, link in link_axis_pairs
+            if kind == axis.key
         ]
         existing = _as_list(fm.get(axis.link_field) or [])
         links_by_axis[axis.key] = _unique([*existing, *axis_links])
@@ -681,6 +744,63 @@ def apply_link_decision(
     )
     write_note(note_path, fm, body)
     return links
+
+
+def _catalog_vault_path(catalog: DomainCatalog) -> Path | None:
+    if not catalog.domains:
+        return None
+    return catalog.domains[0].vault_path
+
+
+def _ensure_domain_for_proposal(
+    proposal: CategoryProposal,
+    axis: ClassificationAxis,
+    catalog: DomainCatalog,
+    *,
+    note_path: Path,
+    vault_path: Path | None,
+    dry_run: bool,
+) -> str | None:
+    existing = catalog.find(proposal.title, proposal.kind)
+    if existing:
+        return existing.wikilink
+    if vault_path is None:
+        return None
+    domain_path = vault_path / axis.target_dir / f"{safe_filename(proposal.title)}.md"
+    try:
+        domain_link = f"[[{domain_path.relative_to(vault_path).with_suffix('')}]]"
+    except ValueError:
+        domain_link = f"[[{domain_path.stem}]]"
+    if dry_run:
+        return domain_link
+    if not domain_path.exists():
+        domain_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            source_link = f"[[{note_path.relative_to(vault_path).with_suffix('')}]]"
+        except ValueError:
+            source_link = f"[[{note_path.stem}]]"
+        domain_fm = {
+            "type": axis.key,
+            "title": proposal.title,
+            "status": "active",
+            "created": datetime.now(timezone.utc).isoformat(),
+            "created_from_classification": source_link,
+            "classification_confidence": round(proposal.confidence, 3),
+            "classification_rationale": proposal.rationale,
+        }
+        domain_body = f"# {proposal.title}\n\n## Notes\n\n"
+        write_note(domain_path, domain_fm, domain_body)
+    catalog.domains.append(
+        Domain(
+            kind=axis.key,
+            title=proposal.title,
+            path=domain_path,
+            vault_path=vault_path,
+            aliases=[],
+            description=proposal.rationale,
+        )
+    )
+    return domain_link
 
 
 def _link_kind(link: str, catalog: DomainCatalog) -> str:

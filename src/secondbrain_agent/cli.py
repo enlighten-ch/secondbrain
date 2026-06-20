@@ -909,6 +909,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                 decision,
                 catalog,
                 axes=classification_axes,
+                vault_path=vault_path,
                 dry_run=dry_run,
             )
             linked += 1
@@ -931,6 +932,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                     decision,
                     catalog,
                     axes=classification_axes,
+                    vault_path=vault_path,
                     dry_run=False,
                 )
             candidates += 1
@@ -943,6 +945,7 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                     decision,
                     catalog,
                     axes=classification_axes,
+                    vault_path=vault_path,
                     dry_run=False,
                 )
             review += 1
