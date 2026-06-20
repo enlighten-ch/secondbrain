@@ -402,3 +402,42 @@ Started: Sun May 31 10:44:01 PM KST 2026
   - `base_url` must include `/v1` for OpenAI-compatible Ollama endpoints
   - secondbrain-agent should not call the remote public IP directly; it should use the tunnel endpoint
 ---
+
+## 2026-06-20 - S027
+- Implemented Project/Area KG linking and category feedback workflow:
+  - Added `domain_linking.py` for Project/Area catalog scanning, summary note classification, wikilink writing, category candidate notes, feedback application, and policy review application
+  - Added `AnthropicProvider` for Claude Messages API calls using `ANTHROPIC_API_KEY`
+  - Added CLI commands:
+    - `secondbrain-agent classify-notes`
+    - `secondbrain-agent review-categories`
+    - `secondbrain-agent apply-feedback`
+    - `secondbrain-agent review-policy`
+    - `secondbrain-agent apply-policy`
+- Classification policy implemented:
+  - Remote LLM high confidence links existing Project/Area notes automatically
+  - Ambiguous notes escalate to Claude when enabled
+  - Claude category proposals are written as pending candidate notes, not official Project/Area notes
+  - User approve/reject/correct decisions are applied through `apply-feedback`
+  - Claude policy reviews are written as Obsidian notes and only applied after user approval
+- Updated config and docs:
+  - `config.example.yaml` documents classification targets, thresholds, Claude escalation, candidate directory, and review directories
+  - `.env.example` documents `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL`
+  - `README.md` documents Project/Area linking, category feedback, and policy review workflows
+  - Local ignored `config.yaml` was updated with the same classification policy shape, without secrets
+- Added tests:
+  - Domain catalog scanning
+  - Existing domain auto-linking
+  - Claude new-category candidate flow
+  - Feedback approval application
+  - Category review dashboard
+  - Policy review and apply workflow
+  - CLI dry-run/review/apply-policy command coverage
+- Tests run:
+  - `pytest tests/test_domain_linking.py` — 6 passed
+  - `pytest tests/test_cli.py::TestClassificationCommands tests/test_cli.py::TestScanAdditional tests/test_cli.py::TestScan` — 9 passed
+  - `pytest` — 551 passed
+- **Learnings for future iterations:**
+  - `classify-notes --dry-run` should not build providers or require API keys
+  - Claude should propose category candidates and policy changes, while secondbrain-agent controls idempotent file application
+  - Feedback and policy changes should stay as Obsidian-visible review artifacts before being applied
+---

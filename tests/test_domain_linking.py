@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import yaml
+
+from secondbrain_agent.domain_linking import (
+    apply_feedback,
+    apply_link_decision,
+    apply_policy,
+    build_domain_catalog,
+    candidate_summary_notes,
+    classify_note,
+    read_note,
+    review_categories,
+    review_policy,
+    write_category_candidates,
+)
+from secondbrain_agent.llm import LLMProvider
+
+
+class FakeProvider(LLMProvider):
+    def __init__(self, response: dict | str) -> None:
+        self.response = response
+        self.prompts: list[str] = []
+
+    def complete(self, prompt: str) -> str:
+        self.prompts.append(prompt)
+        if isinstance(self.response, str):
+            return self.response
+        return json.dumps(self.response)
+
+
+def _write_note(path: Path, frontmatter: dict, body: str = "# Note\n\nBody") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "---\n"
+        + yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True)
+        + "---\n"
+        + body,
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_build_domain_catalog_reads_project_and_area_notes(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(
+        vault / "10_Projects" / "secondbrain.md",
+        {"title": "secondbrain", "aliases": ["secondbrain-agent"]},
+        "# secondbrain\n\nObsidian automation.",
+    )
+    _write_note(
+        vault / "20_Areas" / "Knowledge Management.md",
+        {"title": "Knowledge Management"},
+        "# Knowledge Management\n\nPersonal knowledge systems.",
+    )
+
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+
+    assert catalog.find("secondbrain", "project").wikilink == "[[10_Projects/secondbrain]]"
+    assert catalog.find("[[20_Areas/Knowledge Management]]", "area").title == "Knowledge Management"
+
+
+def test_classify_note_auto_links_existing_domains(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    project = _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
+    _write_note(vault / "20_Areas" / "Knowledge Management.md", {"title": "Knowledge Management"})
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
+        {"type": "ai-chat-summary", "title": "Remote LLM setup"},
+        "# Remote LLM setup\n\n## 프로젝트 연결\n\n- **Project:** unknown\n",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+    provider = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.91,
+                    "rationale": "Matches implementation work.",
+                },
+                {
+                    "kind": "area",
+                    "title": "Knowledge Management",
+                    "confidence": 0.88,
+                    "rationale": "KG automation.",
+                },
+            ],
+            "new_categories": [],
+            "rationale": "Strong existing match.",
+        }
+    )
+
+    decision = classify_note(summary, catalog, provider, claude_provider=None)
+    links = apply_link_decision(summary, decision, catalog)
+    fm, body = read_note(summary)
+
+    assert project.exists()
+    assert decision.status == "linked"
+    assert links == ["[[10_Projects/secondbrain]]", "[[20_Areas/Knowledge Management]]"]
+    assert fm["classification_status"] == "linked"
+    assert fm["project_links"] == ["[[10_Projects/secondbrain]]"]
+    assert "### Projects" in body
+    assert "[[20_Areas/Knowledge Management]]" in body
+
+
+def test_claude_new_category_writes_candidate_and_apply_feedback_approves(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
+        {"type": "ai-chat-summary", "title": "Remote LLM setup"},
+        "# Remote LLM setup\n\nBody",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+    remote = FakeProvider({"matches": [], "new_categories": [], "rationale": "Unsure."})
+    claude = FakeProvider(
+        {
+            "matches": [],
+            "new_categories": [
+                {
+                    "kind": "project",
+                    "title": "Remote LLM Infrastructure",
+                    "confidence": 0.9,
+                    "rationale": "Repeated infrastructure domain.",
+                    "suggested_parent": "",
+                }
+            ],
+            "rationale": "Needs a new project candidate.",
+        }
+    )
+
+    decision = classify_note(
+        summary,
+        catalog,
+        remote,
+        claude_provider=claude,
+        remote_escalate_min=0.0,
+    )
+    candidates_dir = vault / "00_Inbox" / "Category_Candidates"
+    paths = write_category_candidates(vault, candidates_dir, summary, decision)
+    assert decision.status == "candidate"
+    assert paths[0].exists()
+
+    fm, body = read_note(paths[0])
+    fm["decision"] = "approve"
+    paths[0].write_text(
+        "---\n"
+        + yaml.safe_dump(fm, sort_keys=False, allow_unicode=True)
+        + "---\n"
+        + body,
+        encoding="utf-8",
+    )
+    actions = apply_feedback(
+        vault,
+        candidates_dir,
+        vault / "_Agent" / "Classification",
+        catalog,
+    )
+    summary_fm, _ = read_note(summary)
+
+    assert actions
+    assert (vault / "10_Projects" / "Remote-LLM-Infrastructure.md").exists()
+    assert summary_fm["project_links"] == ["[[10_Projects/Remote-LLM-Infrastructure]]"]
+
+
+def test_candidate_summary_notes_skips_raw_and_already_classified(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "30_Resources" / "AI_Chat_Summaries" / "a.md", {"type": "ai-chat-summary"})
+    _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "b.md",
+        {"type": "ai-chat-summary", "classification_status": "linked"},
+    )
+    _write_note(vault / "00_Inbox" / "AI_Chats" / "Raw" / "raw.md", {"type": "ai-chat-raw"})
+
+    notes = candidate_summary_notes(
+        vault,
+        target_dirs=["30_Resources", "00_Inbox"],
+        excluded_dirs=["00_Inbox/AI_Chats/Raw"],
+    )
+
+    assert [p.name for p in notes] == ["a.md"]
+
+
+def test_review_categories_writes_dashboard(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    candidate = _write_note(
+        vault / "00_Inbox" / "Category_Candidates" / "New Domain.md",
+        {
+            "type": "category_candidate",
+            "status": "pending",
+            "candidate_kind": "project",
+            "confidence": 0.84,
+        },
+    )
+
+    out = review_categories(
+        vault,
+        candidate.parent,
+        vault / "_Agent" / "Reviews" / "Category Review.md",
+    )
+
+    assert out.exists()
+    assert "[[00_Inbox/Category_Candidates/New Domain]]" in out.read_text(encoding="utf-8")
+
+
+def test_review_policy_and_apply_policy(tmp_path: Path) -> None:
+    classification_dir = tmp_path / "vault" / "_Agent" / "Classification"
+    provider = FakeProvider(
+        {
+            "summary": "Raise remote threshold.",
+            "suggested_policy": {"thresholds": {"remote_auto_link": 0.87}},
+            "rationale": "Recent rejects increased.",
+        }
+    )
+
+    review_path = review_policy(provider, classification_dir, {"thresholds": {"remote_auto_link": 0.82}})
+    fm, body = read_note(review_path)
+    fm["policy_decision"] = "approve"
+    review_path.write_text(
+        "---\n"
+        + yaml.safe_dump(fm, sort_keys=False, allow_unicode=True)
+        + "---\n"
+        + body,
+        encoding="utf-8",
+    )
+    actions = apply_policy(classification_dir)
+
+    assert actions
+    policy = yaml.safe_load((classification_dir / "policy.yaml").read_text(encoding="utf-8"))
+    assert policy["thresholds"]["remote_auto_link"] == 0.87

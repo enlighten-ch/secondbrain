@@ -16,6 +16,7 @@ DEFAULT_OLLAMA_MODEL = "exaone3.5:7.8b"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_REMOTE_BASE_URL = "http://localhost:8000/v1"
 DEFAULT_REMOTE_MODEL = "exaone3.5:7.8b"
+DEFAULT_ANTHROPIC_MODEL = "claude-3-5-sonnet-latest"
 DEFAULT_MAX_OUTPUT_TOKENS = 1024
 DEFAULT_TIMEOUT_SECONDS = 300
 
@@ -97,6 +98,49 @@ class OpenAICompatibleProvider(LLMProvider):
             return ""
         message = choices[0].get("message", {})
         return str(message.get("content", ""))
+
+
+class AnthropicProvider(LLMProvider):
+    """Anthropic Messages API provider."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_ANTHROPIC_MODEL,
+        timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    ) -> None:
+        self._api_key = api_key
+        self._model = model
+        self._timeout_seconds = timeout_seconds
+        self._max_output_tokens = max_output_tokens
+
+    def complete(self, prompt: str) -> str:
+        payload = {
+            "model": self._model,
+            "max_tokens": self._max_output_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        body = json.dumps(payload).encode("utf-8")
+        req = request.Request(
+            "https://api.anthropic.com/v1/messages",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "x-api-key": self._api_key,
+                "anthropic-version": "2023-06-01",
+            },
+            method="POST",
+        )
+        with request.urlopen(req, timeout=self._timeout_seconds) as resp:
+            raw = resp.read().decode("utf-8")
+        data = json.loads(raw)
+        parts = data.get("content", [])
+        texts = []
+        for part in parts:
+            if isinstance(part, dict) and part.get("type") == "text":
+                texts.append(str(part.get("text", "")))
+        return "\n".join(texts)
 
 
 class OllamaProvider(LLMProvider):

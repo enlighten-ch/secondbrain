@@ -75,6 +75,50 @@ permanent_candidates:
   # Never write directly to 40_Permanent; always use the Candidates subfolder
   candidates_dir: "40_Permanent/Candidates"
 
+classification:
+  enabled: true
+  policy_version: "2026-06-20-v1"
+
+  # Notes that can become KG-linked nodes. Raw notes stay source/audit links only.
+  target_dirs:
+    - "30_Resources/AI_Chat_Summaries"
+    - "40_Permanent/Candidates"
+    - "30_Resources/Syntheses"
+  project_dirs:
+    - "10_Projects"
+  area_dirs:
+    - "20_Areas"
+  excluded_dirs:
+    - "00_Inbox/AI_Chats/Raw"
+    - "00_Inbox/AI_Chats/Needs_Review"
+    - ".obsidian"
+    - "_Agent"
+
+  thresholds:
+    remote_auto_link: 0.82
+    remote_escalate_min: 0.45
+    claude_auto_link: 0.86
+    claude_candidate: 0.75
+
+  primary:
+    provider: "remote"
+
+  escalation:
+    enabled: true
+    provider: "claude"
+    # Read from ANTHROPIC_MODEL when omitted.
+    model: "claude-3-5-sonnet-latest"
+    timeout_seconds: 300
+    max_output_tokens: 2048
+    include_domain_metadata: true
+    include_feedback_history: true
+    max_feedback_examples: 20
+
+  # Claude may propose new categories, but they start here for user approval.
+  category_candidates_dir: "00_Inbox/Category_Candidates"
+  classification_dir: "_Agent/Classification"
+  reviews_dir: "_Agent/Reviews"
+
 logs:
   # Directory where timestamped processing reports are written after each CLI run.
   # Defaults to <vault_path>/<agent.agent_dir>/logs when omitted.

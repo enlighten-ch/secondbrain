@@ -8,6 +8,7 @@ Import AI conversations (ChatGPT, Claude) into your Obsidian vault as structured
 - [ChatGPT Import Workflow](#chatgpt-import-workflow)
 - [Claude Import Workflow](#claude-import-workflow)
 - [Processing and Summarization](#processing-and-summarization)
+- [Project/Area Linking and Category Feedback](#projectarea-linking-and-category-feedback)
 - [Privacy and Needs\_Review Behavior](#privacy-and-needs_review-behavior)
 - [Search and Synthesize](#search-and-synthesize)
 - [Permanent Note Candidates](#permanent-note-candidates)
@@ -25,6 +26,7 @@ Import AI conversations (ChatGPT, Claude) into your Obsidian vault as structured
 - Python 3.11+
 - An Obsidian vault
 - A remote OpenAI-compatible LLM endpoint, remote Ollama endpoint, local Ollama, or OpenAI API key depending on `llm.provider`
+- Optional Anthropic Claude API key for category escalation and policy review
 
 ### Install
 
@@ -67,6 +69,13 @@ Environment alternative:
 export REMOTE_LLM_BASE_URL="http://127.0.0.1:11435/v1"
 export REMOTE_LLM_MODEL="mistral-small3.2:24b"
 export REMOTE_LLM_API_KEY="..."  # only if required by the server
+```
+
+For Claude escalation and policy review, set the Anthropic key only in `.env` or the shell environment:
+
+```bash
+export ANTHROPIC_API_KEY="..."
+export ANTHROPIC_MODEL="claude-3-5-sonnet-latest"
 ```
 
 ---
@@ -178,6 +187,113 @@ secondbrain scan
 ```
 
 Checks `importer.imports_dir` for unrecognized or unimported export files.
+
+---
+
+## Project/Area Linking and Category Feedback
+
+The classification workflow turns summary notes into Obsidian KG nodes by linking them to existing Project and Area notes. Raw chat notes keep their source links but are excluded from KG classification targets by default.
+
+Initial policy:
+
+```text
+remote confidence >= 0.82      -> auto-link existing Project/Area
+0.45 <= remote confidence < .82 -> escalate to Claude
+Claude high confidence          -> auto-link existing Project/Area
+Claude proposes new domain      -> write category candidate
+still ambiguous                 -> classification_status: needs_review
+```
+
+Claude API keys must be provided through environment variables, not committed config:
+
+```bash
+export ANTHROPIC_API_KEY="..."
+export ANTHROPIC_MODEL="claude-3-5-sonnet-latest"
+```
+
+### Classify summary notes
+
+```bash
+secondbrain-agent classify-notes --limit 20 --dry-run
+secondbrain-agent classify-notes --limit 20
+```
+
+`--dry-run` lists target notes and catalog size without calling any LLM. The real run uses the configured remote LLM as the primary classifier and Claude for escalation.
+
+When a note is linked, the agent updates frontmatter:
+
+```yaml
+project_links:
+  - "[[10_Projects/secondbrain]]"
+area_links:
+  - "[[20_Areas/Knowledge Management]]"
+classification_status: linked
+classification_method: claude_escalated
+classification_confidence: 0.91
+```
+
+### Review category candidates
+
+Claude can propose new categories, but they are written as pending candidate notes first:
+
+```text
+00_Inbox/Category_Candidates/
+```
+
+Generate a review dashboard:
+
+```bash
+secondbrain-agent review-categories
+```
+
+In Obsidian, approve/reject/correct a candidate by editing frontmatter:
+
+```yaml
+decision: approve
+```
+
+```yaml
+decision: reject
+user_feedback: "별도 project가 아니라 secondbrain 구현 세부사항임."
+```
+
+```yaml
+decision: correct
+corrected_title: secondbrain
+corrected_kind: project
+user_feedback: "secondbrain 하위 구현 주제로 분류."
+```
+
+Apply feedback:
+
+```bash
+secondbrain-agent apply-feedback --dry-run
+secondbrain-agent apply-feedback
+```
+
+Feedback is recorded under `_Agent/Classification/feedback.jsonl` and included in later Claude classification context.
+
+### Review classification policy
+
+Claude can also review the policy itself using accumulated decisions and feedback:
+
+```bash
+secondbrain-agent review-policy
+```
+
+This writes a pending review note under:
+
+```text
+_Agent/Classification/Policy_Reviews/
+```
+
+After setting `policy_decision: approve` in the review note, apply it:
+
+```bash
+secondbrain-agent apply-policy
+```
+
+Approved policy updates are stored in `_Agent/Classification/policy.yaml`.
 
 ---
 

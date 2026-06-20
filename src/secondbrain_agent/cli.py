@@ -19,6 +19,7 @@ from secondbrain_agent.importers import chatgpt as chatgpt_importer
 from secondbrain_agent.importers import claude as claude_importer
 from secondbrain_agent.llm import (
     DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_ANTHROPIC_MODEL,
     DEFAULT_OLLAMA_BASE_URL,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OPENAI_MODEL,
@@ -26,10 +27,24 @@ from secondbrain_agent.llm import (
     DEFAULT_REMOTE_BASE_URL,
     DEFAULT_REMOTE_MODEL,
     DEFAULT_TIMEOUT_SECONDS,
+    AnthropicProvider,
     LLMProvider,
     OllamaProvider,
     OpenAICompatibleProvider,
     OpenAIProvider,
+)
+from secondbrain_agent.domain_linking import (
+    apply_feedback as apply_category_feedback,
+    apply_link_decision,
+    apply_policy as apply_classification_policy,
+    build_domain_catalog,
+    candidate_summary_notes,
+    classify_note,
+    read_feedback_context,
+    review_categories as write_category_review,
+    review_policy as write_policy_review,
+    write_category_candidates,
+    write_decision_log,
 )
 from secondbrain_agent.manifest import ImportManifest
 from secondbrain_agent.models import Conversation
@@ -222,6 +237,74 @@ def _build_llm_provider(cfg: dict) -> LLMProvider:
         )
 
     raise click.ClickException(f"Unsupported LLM provider: {provider_name}")
+
+
+def _build_anthropic_provider(cfg: dict) -> LLMProvider:
+    classification_cfg = cfg.get("classification", {}) or {}
+    escalation_cfg = classification_cfg.get("escalation", {}) or {}
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if not api_key:
+        raise click.ClickException(
+            "ANTHROPIC_API_KEY not set. Add it to .env or environment."
+        )
+    return AnthropicProvider(
+        api_key=api_key,
+        model=str(
+            escalation_cfg.get("model")
+            or os.environ.get("ANTHROPIC_MODEL")
+            or DEFAULT_ANTHROPIC_MODEL
+        ),
+        timeout_seconds=_parse_int(
+            escalation_cfg.get("timeout_seconds"),
+            DEFAULT_TIMEOUT_SECONDS,
+        ),
+        max_output_tokens=_parse_int(
+            escalation_cfg.get("max_output_tokens"),
+            DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+    )
+
+
+def _classification_paths(cfg: dict) -> tuple[Path, dict, Path, Path]:
+    vault_path = Path(cfg["obsidian"]["vault_path"])
+    classification_cfg = cfg.get("classification", {}) or {}
+    classification_dir = vault_path / classification_cfg.get(
+        "classification_dir", "_Agent/Classification"
+    )
+    candidates_dir = vault_path / classification_cfg.get(
+        "category_candidates_dir", "00_Inbox/Category_Candidates"
+    )
+    return vault_path, classification_cfg, classification_dir, candidates_dir
+
+
+def _classification_thresholds(classification_cfg: dict) -> dict:
+    thresholds = classification_cfg.get("thresholds", {}) or {}
+    primary_cfg = classification_cfg.get("primary", {}) or {}
+    escalation_cfg = classification_cfg.get("escalation", {}) or {}
+    return {
+        "remote_auto_link": _parse_float(
+            thresholds.get(
+                "remote_auto_link",
+                primary_cfg.get("confidence_threshold", 0.82),
+            ),
+            0.82,
+        ),
+        "remote_escalate_min": _parse_float(
+            thresholds.get(
+                "remote_escalate_min",
+                escalation_cfg.get("trigger_above_confidence", 0.45),
+            ),
+            0.45,
+        ),
+        "claude_auto_link": _parse_float(
+            thresholds.get("claude_auto_link", escalation_cfg.get("confidence_threshold", 0.86)),
+            0.86,
+        ),
+        "claude_candidate": _parse_float(
+            thresholds.get("claude_candidate", escalation_cfg.get("candidate_threshold", 0.75)),
+            0.75,
+        ),
+    }
 
 
 @click.group()
@@ -627,6 +710,205 @@ def generate_candidate(
 
     verb = "would generate" if dry_run else "generated"
     click.echo(f"\nDone: {generated} {verb}, {skipped} skipped.")
+
+
+@main.command(name="classify-notes")
+@click.option("--dry-run", is_flag=True, help="Preview note linking without writing files.")
+@click.option("--limit", type=int, default=None, help="Maximum number of notes to classify.")
+@click.pass_context
+def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
+    """Classify summary notes into Project/Area links and category candidates."""
+    cfg = ctx.obj["cfg"]
+    vault_path, classification_cfg, classification_dir, candidates_dir = _classification_paths(cfg)
+    target_dirs = classification_cfg.get("target_dirs") or [
+        cfg["obsidian"]["summary_notes_dir"],
+        "40_Permanent/Candidates",
+        "30_Resources/Syntheses",
+    ]
+    excluded_dirs = classification_cfg.get("excluded_dirs") or [
+        "00_Inbox/AI_Chats/Raw",
+        "00_Inbox/AI_Chats/Needs_Review",
+        ".obsidian",
+        "_Agent",
+    ]
+    project_dirs = classification_cfg.get("project_dirs") or ["10_Projects"]
+    area_dirs = classification_cfg.get("area_dirs") or ["20_Areas"]
+    thresholds = _classification_thresholds(classification_cfg)
+
+    notes = candidate_summary_notes(
+        vault_path,
+        target_dirs=target_dirs,
+        excluded_dirs=excluded_dirs,
+        limit=limit,
+    )
+    if not notes:
+        click.echo("No notes found for classification.")
+        return
+
+    if dry_run:
+        click.echo("[dry-run] Previewing classification — no files will be written.\n")
+
+    catalog = build_domain_catalog(vault_path, project_dirs, area_dirs)
+    if dry_run:
+        for note_path in notes:
+            click.echo(f"  [would classify] {note_path.relative_to(vault_path)}")
+        click.echo(
+            f"\n[dry-run] {len(notes)} note(s) would be classified "
+            f"against {len(catalog.domains)} Project/Area domain(s)."
+        )
+        return
+
+    primary_provider = _build_llm_provider(cfg)
+    escalation_cfg = classification_cfg.get("escalation", {}) or {}
+    claude_provider = (
+        _build_anthropic_provider(cfg)
+        if bool(escalation_cfg.get("enabled", True))
+        else None
+    )
+    feedback_context = read_feedback_context(
+        classification_dir,
+        max_lines=_parse_int(
+            escalation_cfg.get("max_feedback_examples"),
+            20,
+        ),
+    )
+
+    linked = 0
+    candidates = 0
+    review = 0
+    for note_path in notes:
+        decision = classify_note(
+            note_path,
+            catalog,
+            primary_provider,
+            claude_provider=claude_provider,
+            feedback_context=feedback_context,
+            **thresholds,
+        )
+        rel = note_path.relative_to(vault_path)
+        if decision.status == "linked":
+            links = apply_link_decision(note_path, decision, catalog, dry_run=dry_run)
+            linked += 1
+            click.echo(f"  [link] {rel} → {', '.join(links) if links else '(none)'}")
+        elif decision.status == "candidate":
+            paths = write_category_candidates(
+                vault_path,
+                candidates_dir,
+                note_path,
+                decision,
+                dry_run=dry_run,
+            )
+            if not dry_run:
+                apply_link_decision(note_path, decision, catalog, dry_run=False)
+            candidates += 1
+            names = ", ".join(p.name for p in paths) if paths else "(none)"
+            click.echo(f"  [candidate] {rel} → {names}")
+        else:
+            if not dry_run:
+                apply_link_decision(note_path, decision, catalog, dry_run=False)
+            review += 1
+            click.echo(f"  [needs review] {rel} ({decision.confidence:.2f})")
+
+        if not dry_run:
+            write_decision_log(
+                classification_dir,
+                {
+                    "note": str(rel),
+                    "status": decision.status,
+                    "method": decision.method,
+                    "confidence": decision.confidence,
+                    "matches": [m.__dict__ for m in decision.matches],
+                    "new_categories": [c.__dict__ for c in decision.new_categories],
+                    "rationale": decision.rationale,
+                },
+            )
+
+    verb = "would classify" if dry_run else "classified"
+    click.echo(
+        f"\nDone: {len(notes)} {verb}; "
+        f"{linked} linked, {candidates} candidate, {review} needs_review."
+    )
+
+
+@main.command(name="review-categories")
+@click.pass_context
+def review_categories(ctx: click.Context) -> None:
+    """Write an Obsidian dashboard for pending category candidates."""
+    cfg = ctx.obj["cfg"]
+    vault_path, classification_cfg, _, candidates_dir = _classification_paths(cfg)
+    reviews_dir = vault_path / classification_cfg.get("reviews_dir", "_Agent/Reviews")
+    review_path = reviews_dir / "Category Review.md"
+    out_path = write_category_review(vault_path, candidates_dir, review_path)
+    click.echo(f"Category review written to: {out_path}")
+
+
+@main.command(name="apply-feedback")
+@click.option("--dry-run", is_flag=True, help="Preview feedback application without writing files.")
+@click.pass_context
+def apply_feedback(ctx: click.Context, dry_run: bool) -> None:
+    """Apply approve/reject/correct decisions from category candidate notes."""
+    cfg = ctx.obj["cfg"]
+    vault_path, classification_cfg, classification_dir, candidates_dir = _classification_paths(cfg)
+    catalog = build_domain_catalog(
+        vault_path,
+        classification_cfg.get("project_dirs") or ["10_Projects"],
+        classification_cfg.get("area_dirs") or ["20_Areas"],
+    )
+    actions = apply_category_feedback(
+        vault_path,
+        candidates_dir,
+        classification_dir,
+        catalog,
+        dry_run=dry_run,
+    )
+    if not actions:
+        click.echo("No category feedback decisions to apply.")
+        return
+    for action in actions:
+        prefix = "[dry-run] " if dry_run else ""
+        click.echo(f"  {prefix}{action}")
+    click.echo(f"\nDone: {len(actions)} feedback decision(s) {'would apply' if dry_run else 'applied'}.")
+
+
+@main.command(name="review-policy")
+@click.option("--dry-run", is_flag=True, help="Preview the planned policy review path.")
+@click.pass_context
+def review_policy(ctx: click.Context, dry_run: bool) -> None:
+    """Ask Claude to review accumulated classification policy and feedback."""
+    cfg = ctx.obj["cfg"]
+    _, classification_cfg, classification_dir, _ = _classification_paths(cfg)
+    provider = _build_anthropic_provider(cfg)
+    current_policy = {
+        "thresholds": _classification_thresholds(classification_cfg),
+        "policy_version": classification_cfg.get("policy_version", "v1"),
+    }
+    out_path = write_policy_review(
+        provider,
+        classification_dir,
+        current_policy,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        click.echo(f"[dry-run] Would write policy review to: {out_path}")
+    else:
+        click.echo(f"Policy review written to: {out_path}")
+
+
+@main.command(name="apply-policy")
+@click.option("--dry-run", is_flag=True, help="Preview policy application without writing files.")
+@click.pass_context
+def apply_policy(ctx: click.Context, dry_run: bool) -> None:
+    """Apply approved classification policy review notes."""
+    cfg = ctx.obj["cfg"]
+    _, _, classification_dir, _ = _classification_paths(cfg)
+    actions = apply_classification_policy(classification_dir, dry_run=dry_run)
+    if not actions:
+        click.echo("No approved policy reviews to apply.")
+        return
+    for action in actions:
+        prefix = "[dry-run] " if dry_run else ""
+        click.echo(f"  {prefix}{action}")
+    click.echo(f"\nDone: {len(actions)} policy review(s) {'would apply' if dry_run else 'applied'}.")
 
 
 @main.command()

@@ -136,7 +136,7 @@ tags:
     return dest
 
 
-class TestScan:
+class TestScanAdditional:
     def test_empty_imports_dir(self, tmp_path):
         cfg = _make_config(tmp_path)
         config_path = _write_config(tmp_path, cfg)
@@ -155,6 +155,98 @@ class TestScan:
         assert "chatgpt" in result.output
         assert "chatgpt_export.json" in result.output
 
+
+class TestClassificationCommands:
+    def test_classify_notes_dry_run_does_not_require_api_keys(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["classification"] = {
+            "target_dirs": ["summaries"],
+            "project_dirs": ["projects"],
+            "area_dirs": ["areas"],
+            "excluded_dirs": [],
+        }
+        vault = Path(cfg["obsidian"]["vault_path"])
+        (vault / "summaries").mkdir()
+        (vault / "summaries" / "note.md").write_text(
+            "---\ntype: ai-chat-summary\ntitle: Note\n---\n# Note\n",
+            encoding="utf-8",
+        )
+        (vault / "projects").mkdir()
+        (vault / "projects" / "secondbrain.md").write_text(
+            "---\ntitle: secondbrain\n---\n# secondbrain\n",
+            encoding="utf-8",
+        )
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "classify-notes", "--dry-run"],
+            env={"OPENAI_API_KEY": ""},
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "[would classify]" in result.output
+        assert "1 Project/Area domain" in result.output
+
+    def test_review_categories_command_writes_dashboard(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["classification"] = {
+            "category_candidates_dir": "candidates",
+            "reviews_dir": "reviews",
+        }
+        vault = Path(cfg["obsidian"]["vault_path"])
+        candidate = vault / "candidates" / "New Domain.md"
+        candidate.parent.mkdir()
+        candidate.write_text(
+            "---\n"
+            "type: category_candidate\n"
+            "status: pending\n"
+            "candidate_kind: project\n"
+            "confidence: 0.9\n"
+            "---\n"
+            "# New Domain\n",
+            encoding="utf-8",
+        )
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "review-categories"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert (vault / "reviews" / "Category Review.md").exists()
+
+    def test_apply_policy_dry_run_reports_approved_review(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["classification"] = {"classification_dir": "_Agent/Classification"}
+        vault = Path(cfg["obsidian"]["vault_path"])
+        review = vault / "_Agent" / "Classification" / "Policy_Reviews" / "review.md"
+        review.parent.mkdir(parents=True)
+        review.write_text(
+            "---\n"
+            "type: classification_policy_review\n"
+            "status: pending\n"
+            "policy_decision: approve\n"
+            "proposed_policy:\n"
+            "  thresholds:\n"
+            "    remote_auto_link: 0.87\n"
+            "---\n"
+            "# Review\n",
+            encoding="utf-8",
+        )
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "apply-policy", "--dry-run"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "would apply" in result.output
+
+
+class TestScan:
     def test_detects_chatgpt_export_in_subdirectory(self, tmp_path):
         cfg = _make_config(tmp_path)
         config_path = _write_config(tmp_path, cfg)
