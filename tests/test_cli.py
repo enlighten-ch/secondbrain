@@ -359,6 +359,29 @@ class TestRemoteLLMConfig:
     def test_remote_model_name_reads_config_only(self):
         assert _llm_model_name({"llm": {"provider": "remote", "model": "configured-model"}}) == "configured-model"
 
+    def test_loads_dotenv_next_to_config_when_run_from_other_directory(self, tmp_path, monkeypatch):
+        cfg = _make_config(tmp_path)
+        cfg["llm"] = {
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "max_output_tokens": 1024,
+        }
+        config_path = _write_config(tmp_path, cfg)
+        (tmp_path / ".env").write_text("OPENAI_API_KEY=config-dir-key\n", encoding="utf-8")
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+        with patch("secondbrain_agent.cli.OpenAIProvider") as mock_provider_cls:
+            result = CliRunner().invoke(
+                main,
+                ["--config", str(config_path), "process"],
+                env={"PWD": str(tmp_path / "other")},
+            )
+
+        assert result.exit_code == 0, result.output
+        mock_provider_cls.assert_called_once()
+        assert mock_provider_cls.call_args.kwargs["api_key"] == "config-dir-key"
+        assert "No unprocessed raw chat notes found" in result.output
+
     def test_missing_config_file(self, tmp_path):
         result = CliRunner().invoke(main, ["--config", str(tmp_path / "missing.yaml"), "scan"])
         assert result.exit_code != 0

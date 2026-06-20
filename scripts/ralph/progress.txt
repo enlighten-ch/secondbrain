@@ -482,3 +482,18 @@ Started: Sun May 31 10:44:01 PM KST 2026
   - Keep README as command reference, and maintain a separate Obsidian-friendly report for project state and operating workflow
   - Provider naming should emphasize protocol, while comments describe deployment topology separately
 ---
+
+## 2026-06-20 - S030
+- Fixed `.env` loading for commands invoked outside the project directory:
+  - CLI now resolves `--config` first
+  - CLI loads `.env` from the directory containing the resolved config file
+  - CLI still also loads the current working directory `.env` for backwards compatibility
+- Added regression coverage:
+  - Running with `--config /path/to/config.yaml` now picks up `/path/to/.env`
+  - Test verifies provider construction receives the API key from the config-adjacent `.env`
+- Tests run:
+  - `pytest tests/test_cli.py::TestRemoteLLMConfig::test_loads_dotenv_next_to_config_when_run_from_other_directory tests/test_cli.py::TestClassificationCommands` — 4 passed
+  - `pytest` — 553 passed
+- **Learnings for future iterations:**
+  - `config.yaml` and `.env` should be treated as a pair when users run the CLI through aliases or absolute `--config` paths
+---

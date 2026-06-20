@@ -74,6 +74,18 @@ def _load_config(config_path: Path) -> dict:
         return yaml.safe_load(f)
 
 
+def _resolve_config_path(config_path: str) -> Path:
+    path = Path(config_path).expanduser()
+    if path.is_absolute():
+        return path
+    return Path.cwd() / path
+
+
+def _load_environment(config_path: Path) -> None:
+    load_dotenv(dotenv_path=config_path.parent / ".env")
+    load_dotenv()
+
+
 def _detect_format(path: Path) -> Optional[str]:
     """Return 'chatgpt', 'claude', or None for unrecognized files."""
     try:
@@ -291,8 +303,9 @@ def _classification_thresholds(classification_cfg: dict) -> dict:
 @click.pass_context
 def main(ctx: click.Context, config_path: str) -> None:
     """Secondbrain Agent: import AI conversations into Obsidian."""
-    load_dotenv()
-    cfg = _load_config(Path(config_path))
+    resolved_config_path = _resolve_config_path(config_path)
+    _load_environment(resolved_config_path)
+    cfg = _load_config(resolved_config_path)
     ctx.ensure_object(dict)
     ctx.obj["cfg"] = cfg
 
