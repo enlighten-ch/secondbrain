@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -9,8 +10,11 @@ from secondbrain_agent.action_extractor import ActionItem, render_action_items_m
 from secondbrain_agent.classifier import ClassificationResult
 from secondbrain_agent.llm import LLMProvider
 from secondbrain_agent.models import Conversation
-from secondbrain_agent.obsidian_writer import safe_filename
 from secondbrain_agent.tags import sanitize_tags
+
+_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_MULTI_SPACE = re.compile(r"\s+")
+_MULTI_DASH = re.compile(r"-{2,}")
 
 _PROMPT_TEMPLATE = """\
 You are a knowledge assistant. Analyze the following AI conversation and produce a structured summary.
@@ -61,6 +65,18 @@ def summarize_conversation(conv: Conversation, provider: LLMProvider) -> str:
 
 def _summary_note_title(conv: Conversation) -> str:
     return f"{conv.title} - Summary"
+
+
+def title_filename(name: str, max_len: int = 100) -> str:
+    name = _UNSAFE_FILENAME_CHARS.sub("-", name)
+    name = _MULTI_SPACE.sub(" ", name)
+    name = _MULTI_DASH.sub("-", name)
+    name = name.strip(" .-")
+    return name[:max_len] if name else "untitled"
+
+
+def summary_note_filename(conv: Conversation) -> str:
+    return f"{title_filename(_summary_note_title(conv))}.md"
 
 
 def render_summary_note(
@@ -132,8 +148,7 @@ def write_summary_note(
 ) -> Path:
     """Write summary note to output_dir and return the path written."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    stem = safe_filename(f"{conv.source}_{conv.source_id}_summary")
-    dest = output_dir / f"{stem}.md"
+    dest = output_dir / summary_note_filename(conv)
     dest.write_text(
         render_summary_note(conv, summary, action_items, classification, raw_note_path),
         encoding="utf-8",

@@ -669,7 +669,7 @@ class TestProcess:
 
         raw_content = raw_files[0].read_text(encoding="utf-8")
         assert "status: processed" in raw_content
-        assert "summary_note: '[[chatgpt_conv-001_summary]]'" in raw_content
+        assert "summary_note: '[[Python Tips - Summary]]'" in raw_content
         assert "processed_at:" in raw_content
         assert "sensitivity: low" in raw_content
 
@@ -839,7 +839,7 @@ class TestProcess:
         assert "- [ ] Review generated summary" in summary_content
         raw_content = raw_note.read_text(encoding="utf-8")
         assert "status: processed" in raw_content
-        assert "summary_note: '[[ChatGPT_chatgpt_raw_001_summary]]'" in raw_content
+        assert "summary_note: '[[Raw Chat chatgpt_raw_001 - Summary]]'" in raw_content
 
     def test_process_limit_applies_to_raw_notes(self, tmp_path):
         cfg = _make_config(tmp_path)
@@ -920,7 +920,7 @@ class TestProcessDryRun:
 
         assert result.exit_code == 0, result.output
         assert "would summarize" in result.output
-        assert "_summary.md" in result.output
+        assert "Python Tips - Summary.md" in result.output
 
     def test_dry_run_shows_sensitivity_status(self, tmp_path):
         cfg = _make_config(tmp_path)

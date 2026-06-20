@@ -757,3 +757,17 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Tag cleanup needs both prompt constraints and deterministic post-processing; LLM instructions alone do not protect Obsidian metadata from invalid tags
 ---
+
+## 2026-06-20 - S045
+- Aligned new summary filenames with note titles:
+  - New summary notes now use the rendered summary title as the Markdown filename
+  - Example: `Python Tips - Summary.md` instead of `chatgpt_conv-001_summary.md`
+  - `summary_note` wikilinks written back to raw notes now point at the title-based filename
+  - `process --dry-run` now previews the same title-based filename used by the real write path
+- Added regression coverage:
+  - Summary filename equals `Conversation Title - Summary.md`
+  - Summary filename helper matches the rendered title
+  - Process and dry-run tests assert title-based summary wikilinks/paths
+- **Learnings for future iterations:**
+  - Planned paths and write paths must share the same helper; otherwise dry-run output drifts from actual vault writes
+---

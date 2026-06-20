@@ -51,7 +51,7 @@ from secondbrain_agent.privacy import PrivacyFilter, write_needs_review_note
 from secondbrain_agent.raw_notes import find_unprocessed_raw_chat_notes
 from secondbrain_agent.report import ProcessingReport, _default_next_actions, write_report
 from secondbrain_agent.skill_registry import SkillRegistry
-from secondbrain_agent.summarizer import summarize_conversation, write_summary_note
+from secondbrain_agent.summarizer import summarize_conversation, summary_note_filename, write_summary_note
 from secondbrain_agent.permanent_candidate import (
     PermanentCandidateGenerator,
     is_permanent_candidate,
@@ -493,8 +493,7 @@ def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
         conv = target.conv
         total += 1
         raw_note_path = target.raw_note_path or raw_notes_dir / conversation_filename(conv)
-        stem = safe_filename(f"{conv.source}_{conv.source_id}_summary")
-        summary_path = summary_notes_dir / f"{stem}.md"
+        summary_path = summary_notes_dir / summary_note_filename(conv)
         review_stem = safe_filename(f"{conv.source}_{conv.source_id}_needs_review")
         planned_review_path = needs_review_dir / f"{review_stem}.md"
         sensitivity = privacy_filter.check_conversation(conv)

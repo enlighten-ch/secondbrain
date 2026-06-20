@@ -18,7 +18,9 @@ from secondbrain_agent.models import Conversation, Message
 from secondbrain_agent.summarizer import (
     _build_prompt,
     render_summary_note,
+    summary_note_filename,
     summarize_conversation,
+    title_filename,
     write_summary_note,
 )
 
@@ -541,16 +543,17 @@ class TestWriteSummaryNote:
         path = write_summary_note(conv, _CANNED_SUMMARY, tmp_path)
         assert path.exists()
 
-    def test_filename_contains_source_and_id(self, tmp_path: Path):
+    def test_filename_uses_note_title(self, tmp_path: Path):
         conv = _make_conv()
         path = write_summary_note(conv, _CANNED_SUMMARY, tmp_path)
-        assert "chatgpt" in path.name
-        assert "abc123" in path.name
+        assert path.name == "Test Conversation - Summary.md"
 
-    def test_filename_has_summary_suffix(self, tmp_path: Path):
+    def test_summary_note_filename_matches_rendered_title(self):
         conv = _make_conv()
-        path = write_summary_note(conv, _CANNED_SUMMARY, tmp_path)
-        assert "summary" in path.name
+        assert summary_note_filename(conv) == "Test Conversation - Summary.md"
+
+    def test_title_filename_preserves_spaces_and_replaces_unsafe_chars(self):
+        assert title_filename("ROS Service: Callback Summary") == "ROS Service- Callback Summary"
 
     def test_filename_ends_with_md(self, tmp_path: Path):
         conv = _make_conv()
