@@ -225,6 +225,16 @@ python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resource
 
 기본 동작은 기존 `title`도 H1 기준으로 덮어쓰고 Markdown 파일명도 title로 변경하는 것이다. 파일명은 공백을 유지하고 파일 시스템에서 위험한 문자만 치환한다. frontmatter만 수정하려면 `--no-rename`, 기존 title을 보존하고 누락된 title만 채우려면 `--preserve-existing`을 사용한다. skip되는 note는 `reason=...`, 파일명 충돌은 `file-skip-reason=rename-target-exists` 형태로 사유를 출력한다.
 
+기존 note의 frontmatter `tags`를 일괄 편집하려면 helper를 사용한다.
+
+```bash
+python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --add ai-chat-summary --dry-run
+python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --remove raw --rename ai-chat=ai-chat-summary
+python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --set ai-chat-summary --set knowledge
+```
+
+tag helper는 YAML frontmatter의 `tags`를 대상으로 `--add`, `--remove`, `--rename OLD=NEW`, `--set`, `--dry-run`을 지원한다. `#tag` 형태 입력은 `tag`로 정규화하고, 순서를 유지하면서 중복을 제거한다. 변경이 없는 note는 `reason=no-change`로 skip된다.
+
 ### 5.3 Classify Notes
 
 summary note를 Project/Area와 연결한다.

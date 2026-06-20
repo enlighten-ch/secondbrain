@@ -187,6 +187,16 @@ python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resource
 
 By default it overwrites existing `title` values from the first body line/H1 and renames the Markdown file to the title, preserving spaces and only replacing filesystem-unsafe characters. Add `--no-rename` to update only frontmatter. Add `--preserve-existing` only when you want to fill missing titles while keeping existing titles unchanged. Skipped notes print `reason=...`; rename collisions print `file-skip-reason=rename-target-exists`.
 
+To bulk edit frontmatter tags across notes, use:
+
+```bash
+python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --add ai-chat-summary --dry-run
+python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --remove raw --rename ai-chat=ai-chat-summary
+python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --set ai-chat-summary --set knowledge
+```
+
+The tag helper edits YAML frontmatter `tags`, normalizes leading `#`, preserves tag order, removes duplicates, and supports `--add`, `--remove`, `--rename OLD=NEW`, `--set`, and `--dry-run`. Notes with no tag change print `reason=no-change`.
+
 ### Scan for new exports
 
 ```bash

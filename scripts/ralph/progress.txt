@@ -709,3 +709,17 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Prompt-level axis requirements and post-processing acceptance rules must both be enforced; prompt compliance alone is not enough to protect KG updates
 ---
+
+## 2026-06-20 - S042
+- Added a bulk tag editing helper:
+  - New `scripts/edit_note_tags.py` edits Obsidian YAML frontmatter `tags` across a file or directory
+  - Supports `--add`, `--remove`, `--rename OLD=NEW`, `--set`, and `--dry-run`
+  - Normalizes leading `#`, preserves order, and removes duplicate tags
+  - Notes with no effective tag changes are skipped with `reason=no-change`
+- Updated docs:
+  - README and development guide now include tag helper usage examples
+- Added regression coverage:
+  - Tag normalization, add/remove, rename, set, dry-run, missing-frontmatter creation, skip reason, and CLI output
+- **Learnings for future iterations:**
+  - Vault migration helpers should share the same dry-run and explicit skip-reason behavior so large Obsidian edits are auditable before writing
+---
