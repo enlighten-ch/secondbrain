@@ -201,6 +201,7 @@ class TestOpenAICompatibleProvider:
             model="remote-model",
             base_url="http://llm.example.com/v1",
             api_key="remote-key",
+            temperature=0.2,
             timeout_seconds=120,
             max_output_tokens=512,
         )
@@ -213,6 +214,7 @@ class TestOpenAICompatibleProvider:
         assert '"model": "remote-model"' in captured["body"]
         assert '"content": "summarize this"' in captured["body"]
         assert '"max_tokens": 512' in captured["body"]
+        assert '"temperature": 0.2' in captured["body"]
         assert captured["headers"]["Authorization"] == "Bearer remote-key"
 
 

@@ -379,3 +379,26 @@ Started: Sun May 31 10:44:01 PM KST 2026
   - Keep API keys in environment variables only; config files should describe endpoint/model, not secrets
   - `process --dry-run` is still safe for remote setups because provider construction and LLM calls are skipped in dry-run mode
 ---
+
+## 2026-06-20 - S026
+- Reflected Obsidian SSH tunnel note for remote LLM operation:
+  - Source note: `10_Projects/secondbrain/ssh/SSH Tunnel을 이용한 원격 LLM Server 연결.md`
+  - Aligned default OpenAI-compatible endpoint with SSH tunnel URL: `http://127.0.0.1:11435/v1`
+  - Aligned provider naming with the note: `openai_compatible`
+  - Updated default remote model example to `mistral-small3.2:24b`
+- Improved remote OpenAI-compatible provider:
+  - `OpenAICompatibleProvider` now accepts and sends `temperature`
+  - CLI passes `llm.temperature` through for `remote` / `openai_compatible` providers
+- Updated docs and examples:
+  - `config.example.yaml` documents the SSH tunnel endpoint, model, temperature, max output tokens, and context length
+  - `README.md` points to the Obsidian SSH tunnel note and clarifies that secondbrain-agent should call the local tunnel endpoint, not the public remote IP
+  - `.env.example` now uses `127.0.0.1:11435/v1` and `mistral-small3.2:24b`
+  - Local ignored `config.yaml` was updated for the SSH tunnel endpoint
+- Tests run:
+  - `pytest tests/test_summarizer.py tests/test_cli.py` — 109 passed
+  - `pytest` — 542 passed
+- **Learnings for future iterations:**
+  - The project’s preferred remote LLM path is SSH tunnel: local `127.0.0.1:11435` forwards to remote Ollama `127.0.0.1:11434`
+  - `base_url` must include `/v1` for OpenAI-compatible Ollama endpoints
+  - secondbrain-agent should not call the remote public IP directly; it should use the tunnel endpoint
+---

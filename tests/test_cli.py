@@ -200,9 +200,10 @@ class TestRemoteLLMConfig:
         monkeypatch.setenv("REMOTE_LLM_API_KEY", "test-remote-key")
         cfg = {
             "llm": {
-                "provider": "remote",
+                "provider": "openai_compatible",
                 "base_url": "http://llm.example.com/v1",
                 "model": "remote-model",
+                "temperature": 0.1,
                 "timeout_seconds": 120,
                 "max_output_tokens": 512,
             }
@@ -214,6 +215,7 @@ class TestRemoteLLMConfig:
         assert provider._base_url == "http://llm.example.com/v1"
         assert provider._model == "remote-model"
         assert provider._api_key == "test-remote-key"
+        assert provider._temperature == 0.1
         assert provider._timeout_seconds == 120
         assert provider._max_output_tokens == 512
 

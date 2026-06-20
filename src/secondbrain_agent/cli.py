@@ -213,6 +213,7 @@ def _build_llm_provider(cfg: dict) -> LLMProvider:
                 or DEFAULT_REMOTE_BASE_URL
             ),
             api_key=api_key,
+            temperature=_parse_float(llm_cfg.get("temperature"), 0.2),
             timeout_seconds=_parse_int(
                 llm_cfg.get("timeout_seconds"),
                 DEFAULT_TIMEOUT_SECONDS,

@@ -39,24 +39,33 @@ cp config.example.yaml config.yaml
 cp .env.example .env
 ```
 
-Edit `config.yaml` to point at your Obsidian vault and imports directory. The default processor is `llm.provider: remote`, which calls an OpenAI-compatible `/v1/chat/completions` endpoint. Set `llm.base_url` directly or export `REMOTE_LLM_BASE_URL`. If the remote endpoint requires a token, set `REMOTE_LLM_API_KEY` in `.env` or the shell environment.
+Edit `config.yaml` to point at your Obsidian vault and imports directory. The default processor is `llm.provider: openai_compatible`, which calls an OpenAI-compatible `/v1/chat/completions` endpoint.
+
+For the SSH tunnel setup documented in Obsidian under `10_Projects/secondbrain/ssh/SSH Tunnel을 이용한 원격 LLM Server 연결.md`, keep the remote Ollama server private and expose it locally as:
+
+```text
+http://127.0.0.1:11435/v1
+```
+
+Set `llm.base_url` directly or export `REMOTE_LLM_BASE_URL`. If the endpoint requires a token, set `REMOTE_LLM_API_KEY` in `.env` or the shell environment.
 
 Example remote LLM config:
 
 ```yaml
 llm:
-  provider: "remote"
-  base_url: "http://192.168.0.10:8000/v1"
-  model: "exaone3.5:7.8b"
+  provider: "openai_compatible"
+  base_url: "http://127.0.0.1:11435/v1"
+  model: "mistral-small3.2:24b"
+  temperature: 0.2
   timeout_seconds: 300
-  max_output_tokens: 1024
+  max_output_tokens: 2048
 ```
 
 Environment alternative:
 
 ```bash
-export REMOTE_LLM_BASE_URL="http://192.168.0.10:8000/v1"
-export REMOTE_LLM_MODEL="exaone3.5:7.8b"
+export REMOTE_LLM_BASE_URL="http://127.0.0.1:11435/v1"
+export REMOTE_LLM_MODEL="mistral-small3.2:24b"
 export REMOTE_LLM_API_KEY="..."  # only if required by the server
 ```
 
@@ -126,7 +135,7 @@ export REMOTE_LLM_API_KEY="..."  # only if required by the server
 
 ## Processing and Summarization
 
-The `process` command reads Markdown raw chat notes from `obsidian.raw_notes_dir`, selects notes with `type: ai-chat-raw` and `status: unprocessed`, calls the configured LLM provider to generate summaries, action items, and classifications, then writes summary notes to `obsidian.summary_notes_dir`. With `llm.provider: remote`, the actual LLM call goes to the configured remote OpenAI-compatible endpoint. `--dry-run` never calls the LLM.
+The `process` command reads Markdown raw chat notes from `obsidian.raw_notes_dir`, selects notes with `type: ai-chat-raw` and `status: unprocessed`, calls the configured LLM provider to generate summaries, action items, and classifications, then writes summary notes to `obsidian.summary_notes_dir`. With `llm.provider: openai_compatible`, the actual LLM call goes to the configured OpenAI-compatible endpoint, typically the local SSH tunnel endpoint. `--dry-run` never calls the LLM.
 
 Recommended vault layout:
 

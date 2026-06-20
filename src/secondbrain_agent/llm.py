@@ -60,12 +60,14 @@ class OpenAICompatibleProvider(LLMProvider):
         model: str = DEFAULT_REMOTE_MODEL,
         base_url: str = DEFAULT_REMOTE_BASE_URL,
         api_key: str | None = None,
+        temperature: float | None = None,
         timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     ) -> None:
         self._model = model
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
+        self._temperature = temperature
         self._timeout_seconds = timeout_seconds
         self._max_output_tokens = max_output_tokens
 
@@ -75,6 +77,8 @@ class OpenAICompatibleProvider(LLMProvider):
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": self._max_output_tokens,
         }
+        if self._temperature is not None:
+            payload["temperature"] = self._temperature
         body = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self._api_key:

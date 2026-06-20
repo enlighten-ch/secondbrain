@@ -18,19 +18,22 @@ importer:
 llm:
   # Provider to use: "remote" for OpenAI-compatible remote servers,
   # "ollama" for Ollama /api/generate, or "openai" for OpenAI API.
-  provider: "remote"
+  provider: "openai_compatible"
   # Remote OpenAI-compatible server URL. Can also be set via REMOTE_LLM_BASE_URL.
-  # Examples: "http://192.168.0.10:8000/v1", "https://llm.example.com/v1"
-  base_url: "http://localhost:8000/v1"
+  # SSH tunnel setup should expose remote Ollama as local 127.0.0.1:11435.
+  base_url: "http://127.0.0.1:11435/v1"
   # Remote model name. Can also be set via REMOTE_LLM_MODEL.
-  model: "exaone3.5:7.8b"
+  model: "mistral-small3.2:24b"
+  # Sampling temperature for compatible endpoints that support it.
+  temperature: 0.2
   # HTTP timeout for remote generation
   timeout_seconds: 300
   # Maximum generated tokens for summary generation
-  max_output_tokens: 1024
+  max_output_tokens: 2048
+  # Intended context size; documented for remote server configuration.
+  context_length: 65536
 
   # Ollama-specific options, used only when provider: "ollama"
-  temperature: 0.2
   num_ctx: 4096
 
 privacy:
