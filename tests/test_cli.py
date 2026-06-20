@@ -270,6 +270,85 @@ class TestClassificationCommands:
         assert "[would classify]" in result.output
         assert "1 Project/Area domain" in result.output
 
+    def test_classify_notes_syncs_stale_area_without_reclassification(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["classification"] = {
+            "target_dirs": ["summaries"],
+            "axes": [
+                {
+                    "key": "project",
+                    "label": "Projects",
+                    "dirs": ["projects"],
+                    "target_dir": "projects",
+                    "link_field": "project_links",
+                    "candidate_field": "candidate_project",
+                    "corrected_field": "corrected_project",
+                },
+                {
+                    "key": "area",
+                    "label": "Areas",
+                    "dirs": ["areas"],
+                    "target_dir": "areas",
+                    "link_field": "area_links",
+                    "candidate_field": "candidate_area",
+                    "corrected_field": "corrected_area",
+                },
+            ],
+            "excluded_dirs": [],
+            "thresholds": {
+                "remote_auto_link": 0.82,
+                "remote_escalate_min": 0.45,
+                "claude_auto_link": 0.86,
+                "claude_candidate": 0.75,
+            },
+            "escalation": {
+                "enabled": True,
+                "model": "claude-3-5-sonnet-latest",
+                "timeout_seconds": 300,
+                "max_output_tokens": 2048,
+                "max_feedback_examples": 20,
+            },
+            "category_candidates_dir": "candidates",
+            "classification_dir": "_Agent/Classification",
+            "reviews_dir": "reviews",
+        }
+        vault = Path(cfg["obsidian"]["vault_path"])
+        (vault / "summaries").mkdir()
+        (vault / "projects").mkdir()
+        (vault / "areas").mkdir()
+        (vault / "projects" / "secondbrain.md").write_text(
+            "---\ntitle: secondbrain\n---\n# secondbrain\n",
+            encoding="utf-8",
+        )
+        (vault / "areas" / "Knowledge Management.md").write_text(
+            "---\ntitle: Knowledge Management\n---\n# Knowledge Management\n",
+            encoding="utf-8",
+        )
+        note = vault / "summaries" / "linked.md"
+        note.write_text(
+            "---\n"
+            "type: ai-chat-summary\n"
+            "classification_status: linked\n"
+            "project: unknown\n"
+            "area: unknown\n"
+            "project_links:\n"
+            "  - '[[projects/secondbrain]]'\n"
+            "area_links:\n"
+            "  - '[[areas/Knowledge Management]]'\n"
+            "---\n# Linked\n",
+            encoding="utf-8",
+        )
+        config_path = _write_config(tmp_path, cfg)
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "classify-notes"])
+
+        assert result.exit_code == 0, result.output
+        assert "[sync]" in result.output
+        assert "no notes found for classification" in result.output
+        content = note.read_text(encoding="utf-8")
+        assert "project: secondbrain" in content
+        assert "area: Knowledge Management" in content
+
     def test_review_categories_command_writes_dashboard(self, tmp_path):
         cfg = _make_config(tmp_path)
         cfg["classification"] = {

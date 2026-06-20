@@ -781,3 +781,18 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Helper documentation should state whether a command mutates filenames, calls an LLM, or rewrites metadata before showing the non-dry-run command
 ---
+
+## 2026-06-20 - S047
+- Fixed stale Project/Area scalar metadata:
+  - `classify-notes` now syncs scalar axis fields such as `project` and `area` from existing `project_links` / `area_links`
+  - Already-classified notes are still skipped for expensive LLM reclassification, but their stale scalar metadata is repaired
+  - `apply_link_decision(...)` can now derive scalar axis titles from wikilinks via the domain catalog when the decision title list is incomplete
+- Root cause:
+  - Notes with `classification_status: linked` were excluded by `candidate_summary_notes(...)`
+  - Older notes could therefore keep `area: unknown` forever even when `area_links` was already present
+- Added regression coverage:
+  - Unit test for syncing stale `area` from `area_links`
+  - CLI test proving `classify-notes` repairs stale metadata without requiring reclassification or LLM keys
+- **Learnings for future iterations:**
+  - Expensive classification skip logic must not block cheap deterministic metadata repair
+---

@@ -35,6 +35,8 @@ from secondbrain_agent.domain_linking import (
     read_feedback_context,
     review_categories as write_category_review,
     review_policy as write_policy_review,
+    sync_axis_fields_from_links,
+    target_markdown_notes,
     write_category_candidates,
     write_decision_log,
 )
@@ -846,6 +848,24 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
         },
     )
 
+    catalog = build_domain_catalog(vault_path, axes=classification_axes)
+    sync_updates: list[tuple[Path, dict[str, str]]] = []
+    for note_path in target_markdown_notes(vault_path, target_dirs, excluded_dirs):
+        updates = sync_axis_fields_from_links(
+            note_path,
+            catalog,
+            axes=classification_axes,
+            dry_run=dry_run,
+        )
+        if updates:
+            sync_updates.append((note_path, updates))
+
+    for note_path, updates in sync_updates:
+        rel = note_path.relative_to(vault_path)
+        update_text = ", ".join(f"{key}={value}" for key, value in updates.items())
+        prefix = "[would sync]" if dry_run else "[sync]"
+        click.echo(f"  {prefix} {rel} {update_text}")
+
     notes = candidate_summary_notes(
         vault_path,
         target_dirs=target_dirs,
@@ -853,13 +873,16 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
         limit=limit,
     )
     if not notes:
+        if sync_updates:
+            changed = "would sync" if dry_run else "synced"
+            click.echo(f"\nDone: {len(sync_updates)} note(s) {changed}; no notes found for classification.")
+            return
         click.echo("No notes found for classification.")
         return
 
     if dry_run:
         click.echo("[dry-run] Previewing classification — no files will be written.\n")
 
-    catalog = build_domain_catalog(vault_path, axes=classification_axes)
     if dry_run:
         for note_path in notes:
             click.echo(f"  [would classify] {note_path.relative_to(vault_path)}")

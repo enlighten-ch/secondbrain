@@ -298,6 +298,22 @@ def candidate_summary_notes(
     excluded_dirs: Iterable[str],
     limit: int | None = None,
 ) -> list[Path]:
+    notes: list[Path] = []
+    for path in target_markdown_notes(vault_path, target_dirs, excluded_dirs):
+        fm, _ = read_note(path)
+        if fm.get("classification_status") in ("linked", "candidate", "needs_review"):
+            continue
+        notes.append(path)
+        if limit is not None and len(notes) >= limit:
+            return notes
+    return notes
+
+
+def target_markdown_notes(
+    vault_path: Path,
+    target_dirs: Iterable[str],
+    excluded_dirs: Iterable[str],
+) -> list[Path]:
     excluded_parts = [Path(d).parts for d in excluded_dirs]
     notes: list[Path] = []
     for rel_dir in target_dirs:
@@ -308,12 +324,7 @@ def candidate_summary_notes(
             rel_parts = path.relative_to(vault_path).parts
             if any(rel_parts[: len(parts)] == parts for parts in excluded_parts):
                 continue
-            fm, _ = read_note(path)
-            if fm.get("classification_status") in ("linked", "candidate", "needs_review"):
-                continue
             notes.append(path)
-            if limit is not None and len(notes) >= limit:
-                return notes
     return notes
 
 
@@ -762,11 +773,12 @@ def apply_link_decision(
         axis.link_field: links_by_axis.get(axis.key, [])
         for axis in resolved_axes
     }
-    scalar_axis_frontmatter = {
-        axis.key: titles_by_axis[axis.key][0]
-        for axis in resolved_axes
-        if links_by_axis.get(axis.key) and titles_by_axis.get(axis.key)
-    }
+    scalar_axis_frontmatter = _scalar_axis_frontmatter(
+        resolved_axes,
+        links_by_axis,
+        titles_by_axis,
+        catalog,
+    )
     fm.update(
         {
             **axis_frontmatter,
@@ -789,6 +801,47 @@ def apply_link_decision(
     return links
 
 
+def _scalar_axis_frontmatter(
+    axes: Iterable[ClassificationAxis],
+    links_by_axis: dict[str, list[str]],
+    titles_by_axis: dict[str, list[str]],
+    catalog: DomainCatalog,
+) -> dict[str, str]:
+    updates: dict[str, str] = {}
+    for axis in axes:
+        links = links_by_axis.get(axis.key, [])
+        if not links:
+            continue
+        titles = titles_by_axis.get(axis.key) or _titles_from_links(axis.key, links, catalog)
+        if titles:
+            updates[axis.key] = titles[0]
+    return updates
+
+
+def sync_axis_fields_from_links(
+    note_path: Path,
+    catalog: DomainCatalog,
+    *,
+    axes: Iterable[ClassificationAxis] | None = None,
+    dry_run: bool = False,
+) -> dict[str, str]:
+    resolved_axes = list(axes) if axes is not None else _axes_from_catalog(catalog)
+    fm, body = read_note(note_path)
+    updates: dict[str, str] = {}
+    for axis in resolved_axes:
+        links = _as_list(fm.get(axis.link_field) or [])
+        titles = _titles_from_links(axis.key, links, catalog)
+        if not titles:
+            continue
+        title = titles[0]
+        if fm.get(axis.key) != title:
+            updates[axis.key] = title
+    if updates and not dry_run:
+        fm.update(updates)
+        write_note(note_path, fm, body)
+    return updates
+
+
 def _decision_titles_by_axis(
     decision: LinkDecision,
     axes: Iterable[ClassificationAxis],
@@ -807,6 +860,30 @@ def _decision_titles_by_axis(
         axis_key: _unique(titles)
         for axis_key, titles in titles_by_axis.items()
     }
+
+
+def _titles_from_links(axis_key: str, links: Iterable[Any], catalog: DomainCatalog) -> list[str]:
+    titles: list[str] = []
+    for link in links:
+        link_text = str(link)
+        domain = catalog.find(link_text, axis_key)
+        if domain:
+            titles.append(domain.title)
+            continue
+        fallback = _title_from_wikilink(link_text)
+        if fallback:
+            titles.append(fallback)
+    return _unique(titles)
+
+
+def _title_from_wikilink(link: str) -> str:
+    value = link.strip()
+    if value.startswith("[[") and value.endswith("]]"):
+        value = value[2:-2]
+    value = value.split("|", 1)[0].strip()
+    if not value:
+        return ""
+    return Path(value).with_suffix("").name
 
 
 def _catalog_vault_path(catalog: DomainCatalog) -> Path | None:

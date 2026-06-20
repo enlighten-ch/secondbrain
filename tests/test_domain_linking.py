@@ -17,6 +17,7 @@ from secondbrain_agent.domain_linking import (
     read_note,
     review_categories,
     review_policy,
+    sync_axis_fields_from_links,
     write_category_candidates,
 )
 from secondbrain_agent.llm import LLMProvider
@@ -435,6 +436,32 @@ def test_candidate_summary_notes_skips_raw_and_already_classified(tmp_path: Path
     )
 
     assert [p.name for p in notes] == ["a.md"]
+
+
+def test_sync_axis_fields_from_links_updates_stale_area_scalar(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
+    _write_note(vault / "20_Areas" / "Knowledge Management.md", {"title": "Knowledge Management"})
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "linked.md",
+        {
+            "type": "ai-chat-summary",
+            "classification_status": "linked",
+            "project": "unknown",
+            "area": "unknown",
+            "project_links": ["[[10_Projects/secondbrain]]"],
+            "area_links": ["[[20_Areas/Knowledge Management]]"],
+        },
+        "# Linked\n",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+
+    updates = sync_axis_fields_from_links(summary, catalog)
+    fm, _ = read_note(summary)
+
+    assert updates == {"project": "secondbrain", "area": "Knowledge Management"}
+    assert fm["project"] == "secondbrain"
+    assert fm["area"] == "Knowledge Management"
 
 
 def test_review_categories_writes_dashboard(tmp_path: Path) -> None:

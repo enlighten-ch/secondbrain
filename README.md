@@ -276,6 +276,8 @@ classification_method: claude_escalated
 classification_confidence: 0.91
 ```
 
+`classify-notes` also repairs stale scalar axis fields from existing link fields. For example, if an older note already has `area_links` but still says `area: unknown`, the command syncs `area` from the linked Area note even when the note is skipped for reclassification.
+
 ### Review category candidates
 
 Claude can propose new categories. High-confidence proposals that cover all configured axes are created and linked immediately. Medium-confidence proposals are written as pending candidate notes first:

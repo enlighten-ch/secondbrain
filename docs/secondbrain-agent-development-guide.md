@@ -334,6 +334,8 @@ classification_confidence: 0.91
 
 본문에는 `## 프로젝트 연결` section이 갱신된다.
 
+`classify-notes`는 이미 분류되어 재분류 대상에서 제외되는 note도 `project_links` / `area_links`를 확인해 stale scalar field를 보정한다. 예를 들어 과거 note가 `area_links`는 가지고 있지만 `area: unknown`으로 남아 있으면, 연결된 Area note title을 기준으로 `area`를 동기화한다.
+
 ### 5.4 Review Categories
 
 Claude가 medium-confidence로 제안한 새 category candidate를 Obsidian에서 검토하기 쉽게 dashboard를 만든다.
