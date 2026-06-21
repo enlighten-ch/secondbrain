@@ -120,7 +120,31 @@ Rules for linker metadata:
 
 권장안은 Option A다. 최종 note 형식이 Obsidian 중심이라는 점이 명확하고, 기존 summary body 처리 흐름을 덜 흔든다. 다만 parser 안정성이 부족하면 Option B를 내부 transport로 사용할 수 있다. 어느 경우든 최종 저장은 Obsidian YAML properties로 통일한다.
 
-## 3. Stage 2: Claude LLM 출력 항목
+## 3. Stage 2: Classification Gate와 Claude LLM 출력 항목
+
+`classify-notes`는 먼저 local/remote LLM으로 Project/Area 분류와 classification gate를 함께 만든다. Claude는 모든 note에 호출되는 일반 분류기가 아니라, 더 깊은 판단이 필요한 경우에만 호출되는 governance/escalation 모델이다.
+
+Local/remote LLM은 다음 gate 항목을 반드시 출력한다.
+
+```yaml
+classification_gate:
+  complexity: simple        # simple | moderate | complex
+  importance: low           # low | medium | high | critical
+  depth: shallow            # shallow | moderate | deep
+  enough_information: true
+  ambiguity_level: low      # low | medium | high
+  requires_policy_judgment: false
+  requires_new_domain_judgment: false
+  escalate_to_claude: false
+  rationale: "Simple operational note; local classification is sufficient."
+```
+
+Escalation policy:
+
+- 모든 configured axis가 기존 domain에 high confidence로 매칭되고 local gate가 shallow/simple로 판단하면 Claude를 호출하지 않는다.
+- note가 simple/shallow/low-importance이고 ambiguity가 낮으면 Claude를 호출하지 않는다.
+- 새 domain 생성, policy 판단, 깊은 구조 판단, high-importance note, ambiguous classification은 Claude로 보낸다.
+- low-information note는 Claude를 호출하기보다 `needs_review` 또는 low-confidence local result로 남긴다.
 
 Claude는 기존 Project/Area 분류를 유지하면서, Linker가 후보 검색과 relation 판단을 어떻게 수행할지 결정하는 strategy metadata를 추가한다.
 
@@ -312,9 +336,55 @@ Internal response shape:
     "distinguishing_features": ["..."],
     "concept_abstraction_candidates": ["..."]
   },
+  "classification_gate": {
+    "complexity": "simple",
+    "importance": "low",
+    "depth": "shallow",
+    "enough_information": true,
+    "ambiguity_level": "low",
+    "requires_policy_judgment": false,
+    "requires_new_domain_judgment": false,
+    "escalate_to_claude": false,
+    "rationale": "Simple note; local classification is sufficient."
+  },
   "rationale": "short explanation"
 }
 ```
+
+### Backfill Policy
+
+`classify-notes`는 오래된 summary note가 새 linker metadata를 갖지 않아 `link-notes` 후보 검색이 약해지는 문제를 방지한다.
+
+LLM 없이 backfill하는 필드:
+
+- `linker_summary`
+- `key_claims`
+- `decisions`
+- `action_items`
+- `concepts`
+- `system_components`
+- `temporal_context`
+- `long_term_knowledge_candidates`
+- `has_decision`
+- `decision_count`
+- `has_action_items`
+- `actionable`
+
+새로 분류되는 note에서만 LLM이 판단하는 필드:
+
+- `classification_complexity`
+- `classification_importance`
+- `classification_depth`
+- `classification_ambiguity`
+- `abstraction_level`
+- `knowledge_role`
+- `salience`
+- `linker_mode`
+- `relation_priors`
+- `candidate_retrieval_policy`
+- `semantic_density`
+
+이미 `linked`, `candidate`, `needs_review` 상태인 note는 위 판단 필드를 채우기 위해 local LLM에 다시 보내지 않는다. 완료된 note에는 deterministic backfill만 적용하고, 깊이/중요도/linker mode 판단은 다음 신규 분류부터 생성한다.
 
 ## 4. Note 저장 방식
 
@@ -498,11 +568,12 @@ Linker는 classification 결과를 재사용하지만 classification link를 다
 ```bash
 secondbrain-agent link-notes --limit 20 --dry-run
 secondbrain-agent link-notes --note "30_Resources/AI_Chat_Summaries/Example.md" --dry-run
-secondbrain-agent link-notes --limit 20 --write-obsidian
 secondbrain-agent link-notes --limit 20 --json-report
 secondbrain-agent review-links
 secondbrain-agent apply-link-feedback
 ```
+
+실행 중에는 전체 note 진행률과 현재 note 진행률을 함께 출력한다. stage는 `노트 로드`, `후보 검색중`, `prompt 준비중`, `remote LLM 응답 대기중`, `응답 파싱중`, `graph/candidate 저장중`, `저장/로그 완료` 순서로 표시되며 전체 진행률 기준 남은 예상시간도 함께 표시한다.
 
 옵션 의미:
 
@@ -510,8 +581,33 @@ secondbrain-agent apply-link-feedback
 - `--note`: 특정 note 하나만 link 대상으로 처리한다.
 - `--limit`: 처리할 source note 수를 제한한다.
 - `--json-report`: 사람이 보는 terminal 출력 외에 machine-readable report를 출력한다.
-- `--write-obsidian`: high-confidence link를 Obsidian note에 실제 wikilink로 반영한다.
 - `--include-sensitive`: 기본 제외된 sensitive note를 명시적으로 포함한다.
+- `--force`: `linking_status: completed`인 source note도 다시 linking한다.
+
+Obsidian projection 설정:
+
+```yaml
+linker:
+  write_obsidian: true
+```
+
+`write_obsidian: true`이면 high-confidence link를 source note의 `semantic_links` frontmatter와 `## 관련 노트` section에 반영한다. `false`이면 `_Agent/Graph` graph store만 primary store로 사용한다.
+
+Link candidate note 설정:
+
+```yaml
+linker:
+  candidates:
+    enabled: false
+```
+
+`candidates.enabled: false`가 기본 정책이다. 중간 confidence link는 candidate note를 만들지 않는다. `candidate_requires_high_value: true`이면 high-value source note의 ambiguous link만 Claude escalation 대상이 되고, 그 외에는 `graph_only`로 남긴다. 사람이 직접 link 후보 inbox를 운영하고 싶을 때만 `true`로 둔다.
+
+처리 완료 policy:
+
+- `link-notes`가 source note 처리를 성공적으로 마치면 frontmatter에 `linking_status: completed`를 기록한다.
+- 다음 실행부터 completed source note는 LLM provider 생성 전에 skip한다.
+- completed note도 candidate target으로는 계속 사용한다. skip은 source 재처리 방지용이다.
 
 ### 6.2 Pipeline
 
@@ -522,14 +618,28 @@ secondbrain-agent apply-link-feedback
 4. Retrieve candidate notes using metadata/tag/graph/recency/embedding hook
 5. Merge and rank candidates
 6. Send compressed source + candidates to Linker LLM
-7. Validate LLM output
-8. Apply threshold policy
-9. Append every accepted/candidate/graph-only edge to graph store
-10. Update `knowledge_graph.json` snapshot for the external visualization tool
-11. Optionally project strong links back to Obsidian properties/body
-12. Create link candidate notes for ambiguous links
-13. Write run report
+7. Validate remote LLM output
+8. Escalate ambiguous/high-value cases to Claude when configured
+9. Apply threshold policy
+10. Append every accepted/graph-only edge to graph store
+11. Update `knowledge_graph.json` snapshot for the external visualization tool
+12. Optionally project strong links back to Obsidian properties/body
+13. Optionally create link candidate notes only when `linker.candidates.enabled: true`
+14. Mark source note `linking_status: completed`
+15. Write run report
 ```
+
+LLM input compression policy:
+
+- Source note는 candidate보다 조금 더 풍부하게 전달한다.
+- Source payload에는 `linker_summary`, 핵심 insight, key claim, decision, 장기 지식 후보, permanent 후보, concepts, project/area, tags, 주요 linker strategy field만 포함한다.
+- Candidate payload는 compact하게 유지한다.
+- Candidate payload에는 `path`, `title`, `type`, `linker_summary`, `concepts`, `project`, `area`, `retrieval_signals`, `candidate_score`만 포함한다.
+- Candidate에서는 `action_items`, 긴 `classification_rationale`, 전체 frontmatter metadata를 제거한다.
+- `link-notes` command 실행 중에는 note representation cache를 사용한다. cache는 command scope 안에서만 유지하며, 원문 body가 아니라 추출된 representation만 보관한다.
+- cache 메모리 상한은 `linker.representation_cache_max_mb`에서 MB 단위로 지정한다. `0` 이하로 설정하면 cache를 비활성화한다.
+- prompt 크기 상한은 `linker.max_prompt_chars`에서 지정한다. source + candidate payload가 이 값을 넘으면 낮은 ranking candidate부터 제외한다.
+- local LLM context window를 넘으면 JSON 응답이 잘리거나 비어 `links: []`처럼 보일 수 있으므로, terminal의 `prompt chars`와 `trimmed candidates`를 진단 지표로 사용한다.
 
 ### 6.3 NoteRepresentation
 
@@ -712,16 +822,13 @@ Linker LLM은 strict JSON을 반환한다. 이 JSON은 최종 저장 형식이 �
 {
   "links": [
     {
-      "target": "[[30_Resources/AI_Chat_Summaries/Related Note]]",
       "target_path": "30_Resources/AI_Chat_Summaries/Related Note.md",
       "relation": "supports",
       "confidence": 0.84,
       "rationale": "Both notes describe remote LLM tunnel operation.",
       "evidence": [
         "Both discuss SSH tunnel endpoint http://127.0.0.1:11435/v1."
-      ],
-      "write_to_obsidian": true,
-      "graph_only": false
+      ]
     }
   ],
   "rejected_candidates": [
@@ -739,8 +846,30 @@ Validation rules:
 - `relation` must be in allowed relation taxonomy.
 - `confidence` must be `0.0 <= confidence <= 1.0`.
 - `rationale` must be non-empty.
-- `write_to_obsidian` and `graph_only` must be boolean.
 - raw chat notes cannot be semantic targets by default.
+- LLM은 `write_to_obsidian`, `graph_only`, `status`를 출력하지 않는다.
+  이 값들은 `linker.write_obsidian`, confidence threshold, candidate policy를 기준으로 agent가 결정한다.
+
+### 6.7.1 Claude Linker Escalation Output
+
+Remote linker가 이미 compact source/candidate payload와 1차 link 판단을 만들고, Claude는 이 결과를 검토하는 reviewer로 동작한다.
+
+Claude escalation trigger:
+
+- remote output에 `candidate` 상태 link가 있고, `candidate_requires_high_value: false`이거나 source note가 high-value임
+- source note가 `salience: high` 또는 `salience: critical`인데 high-confidence link가 없음
+- source note의 `linker_mode`가 `architecture_linking`, `decision_chain`, `research_synthesis` 중 하나인데 high-confidence link가 없음
+
+Claude input:
+
+- source note는 remote linker와 같은 richer compressed payload
+- candidate notes는 compact payload
+- `remote_linker_output.links`
+- `remote_linker_output.rejected_candidates`
+- `allowed_relations`
+- `escalation_reason`
+
+Claude output은 remote linker와 같은 JSON schema를 사용한다. secondbrain-agent는 Claude output도 동일한 validation과 threshold policy에 통과시킨 뒤 저장한다. Claude가 유효한 link를 반환하면 `generated_by: linker_claude`, remote-only 결과는 `generated_by: linker_remote`로 graph event에 남긴다.
 
 ### 6.8 Threshold Policy
 
@@ -748,12 +877,16 @@ Validation rules:
 confidence >= 0.82
 → auto link
 
-0.60 <= confidence < 0.82
-→ create link candidate
+candidate <= confidence < 0.82
+→ Claude escalation only when enabled and high-value policy matches
+→ if Claude confirms high confidence, linked
+→ otherwise graph_only by default
 
-confidence < 0.60
+confidence < candidate
 → reject or graph-only weak edge
 ```
+
+Link candidate note 생성은 `linker.candidates.enabled: true`일 때만 예외적으로 사용한다.
 
 `weak_semantic_similarity`와 `analogy`는 graph-only 기본값을 더 보수적으로 둔다. Primary visualization은 별도 graph tool이 담당하므로, Obsidian wikilink 반영은 사용자가 note 안에서 직접 보고 싶은 strong edge에 한정한다.
 
@@ -774,7 +907,8 @@ Strong link는 config가 허용할 때만 source note frontmatter에 projection�
 
 ```yaml
 semantic_links:
-  - target: "[[30_Resources/AI_Chat_Summaries/Related Note]]"
+  - target: "[[30_Resources/AI_Chat_Summaries/Related Note|Related Note]]"
+    target_path: "30_Resources/AI_Chat_Summaries/Related Note.md"
     relation: supports
     confidence: 0.84
     rationale: "Both notes define remote LLM operation through SSH tunnel."
@@ -788,7 +922,7 @@ Strong link는 config가 허용할 때만 본문 `## 관련 노트`에도 projec
 ```markdown
 ## 관련 노트
 
-- [[Related Note]] - supports - remote LLM tunnel 운영 절차가 연결됨
+- [[30_Resources/AI_Chat_Summaries/Related Note|Related Note]] - supports - remote LLM tunnel 운영 절차가 연결됨
 ```
 
 `semantic_edges.jsonl` 예:
@@ -799,14 +933,18 @@ Strong link는 config가 허용할 때만 본문 `## 관련 노트`에도 projec
   "target": "30_Resources/AI_Chat_Summaries/Related Note.md",
   "relation": "analogy",
   "confidence": 0.72,
+  "strength": 0.72,
   "rationale": "Both convert raw operational traces into structured long-term knowledge.",
   "write_to_obsidian": false,
+  "graph_only": false,
   "status": "candidate",
   "created_at": "2026-06-21T00:00:00+09:00"
 }
 ```
 
-Medium-confidence candidate는 별도 note로 만든다.
+`write_to_obsidian`, `graph_only`, `status`, `strength`는 LLM 응답값이 아니라 agent가 validation 이후 계산한 graph event 속성이다. Machine graph에서 `strength`는 항상 `confidence`와 1:1로 같은 값이다.
+
+Medium-confidence candidate note는 `linker.candidates.enabled: true`일 때만 별도 note로 만든다.
 
 ```text
 00_Inbox/Link_Candidates/
@@ -902,6 +1040,7 @@ Obsidian wikilink / Dataview
       "target": "30_Resources/AI_Chat_Summaries/Related Note.md",
       "relation": "supports",
       "confidence": 0.84,
+      "strength": 0.84,
       "status": "linked",
       "write_to_obsidian": true,
       "graph_only": false,
@@ -959,6 +1098,7 @@ node.semantic_density
 node.narrative_axis
 edge.relation
 edge.confidence
+edge.strength
 edge.status
 edge.graph_only
 edge.write_to_obsidian
@@ -1116,13 +1256,9 @@ S017. Add tests and README/helper documentation
 secondbrain-agent link-notes --dry-run --limit 5
 ```
 
-위 명령은 파일을 수정하지 않고 candidate links, relation, confidence, action을 보여줘야 한다.
+위 명령은 파일을 수정하지 않고 links, relation, confidence, action을 보여줘야 한다.
 
-```bash
-secondbrain-agent link-notes --limit 5 --write-obsidian
-```
-
-위 명령은 다음을 생성해야 한다.
+`linker.write_obsidian: true`로 설정한 뒤 `link-notes`를 실행하면 다음을 생성해야 한다.
 
 ```text
 - _Agent/Graph/semantic_edges.jsonl entries
@@ -1130,7 +1266,7 @@ secondbrain-agent link-notes --limit 5 --write-obsidian
 - graph export fields needed by the external visualization tool
 - optional high-confidence links in source note semantic_links frontmatter
 - optional source note ## 관련 노트 section updates
-- 00_Inbox/Link_Candidates notes for medium-confidence links
+- optional 00_Inbox/Link_Candidates notes only when `linker.candidates.enabled: true`
 ```
 
 ```bash

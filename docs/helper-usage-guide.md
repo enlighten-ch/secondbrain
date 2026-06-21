@@ -219,6 +219,7 @@ skip reason:
 
 ```bash
 secondbrain-agent link-notes
+secondbrain-agent sync-obsidian-links
 secondbrain-agent review-links
 secondbrain-agent apply-link-feedback
 ```
@@ -229,7 +230,8 @@ secondbrain-agent apply-link-feedback
 - raw chat note는 기본적으로 semantic linking 대상에서 제외한다.
 - Project/Area 분류 link는 만들지 않는다. 이 링크는 `classify-notes`가 담당한다.
 - 모든 edge는 `_Agent/Graph/semantic_edges.jsonl`과 `_Agent/Graph/knowledge_graph.json`에 기록한다.
-- `--write-obsidian`을 줄 때만 high-confidence link를 note frontmatter/body에 선택적으로 projection한다.
+- `linker.write_obsidian: true`일 때 high-confidence link를 note frontmatter/body에 선택적으로 projection한다.
+- 처리 완료된 source note에는 `linking_status: completed`를 기록하고, 다음 실행부터 기본 skip한다.
 
 dry-run:
 
@@ -246,14 +248,33 @@ secondbrain-agent link-notes --limit 5
 
 Obsidian note에도 strong link projection:
 
+```yaml
+linker:
+  write_obsidian: true
+```
+
 ```bash
-secondbrain-agent link-notes --limit 5 --write-obsidian
+secondbrain-agent link-notes --limit 5
 ```
 
 외부 graph 시각화 tool용 JSON report:
 
 ```bash
 secondbrain-agent link-notes --limit 5 --json-report
+```
+
+이미 생성된 graph link를 Obsidian note에 반영:
+
+```bash
+secondbrain-agent sync-obsidian-links --dry-run
+secondbrain-agent sync-obsidian-links
+```
+
+완료된 note를 강제로 다시 linking:
+
+```bash
+secondbrain-agent link-notes --limit 5 --force
+secondbrain-agent link-notes --note "30_Resources/AI_Chat_Summaries/Example.md" --force
 ```
 
 link candidate 검토 dashboard 생성:
@@ -273,6 +294,15 @@ secondbrain-agent apply-link-feedback
 
 - `link-notes`는 remote LLM을 호출한다.
 - `--dry-run`도 후보 판단을 위해 LLM을 호출하지만 파일은 쓰지 않는다.
+- 이미 `linking_status: completed`인 source note는 기본적으로 LLM 호출 전에 skip한다. 재처리가 필요하면 `--force`를 사용한다.
+- `sync-obsidian-links`는 LLM을 호출하지 않고 `_Agent/Graph/semantic_edges.jsonl`의 linked edge를 source note의 `related_links`, `semantic_links`, `## 관련 노트`에 반영한다.
+- `linker.escalation.enabled: true`이면 high-value source note의 ambiguous link만 Claude에 escalation한다. Claude 설정은 `classification.escalation`의 Anthropic provider 설정을 재사용한다.
+- `linker.candidates.enabled: false`가 기본 방향이다. 중간 confidence link는 candidate note를 만들지 않고, high-value 조건을 만족할 때만 Claude escalation 후 linked 또는 graph_only로 정리한다.
+- LLM 입력은 compact payload를 사용한다. candidate에는 `path`, `title`, `type`, `linker_summary`, `concepts`, `project`, `area`, `retrieval_signals` 중심으로 전달한다.
+- `linker.max_prompt_chars`를 초과하면 낮은 순위 후보를 자동으로 제외해 local LLM context overflow와 JSON 응답 truncation을 방지한다. 실행 결과의 `prompt chars`와 `trimmed candidates`를 확인한다.
+- 실행 중 note representation cache를 사용해 같은 note를 반복 파싱하지 않는다. cache는 command 실행 범위에서만 유지되며 `linker.representation_cache_max_mb`로 메모리 상한을 지정한다. `0`으로 설정하면 cache를 비활성화한다.
+- 실행 중에는 전체 note 진행률, 현재 note 진행률, 남은 예상시간을 함께 출력한다.
+- stage는 `노트 로드`, `후보 검색중`, `prompt 준비중`, `remote LLM 응답 대기중`, `응답 파싱중`, `graph/candidate 저장중`, `저장/로그 완료` 순서로 표시된다.
 - 별도 graph visualization tool은 `_Agent/Graph/knowledge_graph.json`을 primary input으로 사용한다.
 - Obsidian Graph View는 optional curated projection 용도로만 사용한다.
 
@@ -284,6 +314,7 @@ secondbrain-agent apply-link-feedback
 python scripts/backfill_note_titles.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --dry-run
 python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --sanitize --dry-run
 python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_Chat_Summaries --translate-korean --config config.yaml --dry-run
+secondbrain-agent classify-notes --limit 20 --dry-run
 ```
 
 문제가 없으면 같은 명령에서 `--dry-run`을 제거해 적용한다.
@@ -294,4 +325,5 @@ python scripts/edit_note_tags.py /path/to/Obsidian/SecondBrain/30_Resources/AI_C
 | --- | --- | --- |
 | `scripts/backfill_note_titles.py` | H1/첫 본문 줄 기준으로 `title`과 파일명 정리 | 없음 |
 | `scripts/edit_note_tags.py` | frontmatter `tags` 일괄 편집, sanitize, 한글 tag 영어 변환 | `--translate-korean` 사용 시 remote LLM 호출 |
-| `secondbrain-agent link-notes` | note-to-note semantic edge 생성 및 graph export | 항상 remote LLM 호출 |
+| `secondbrain-agent classify-notes` | Project/Area 링크, stale axis sync, deterministic linker metadata backfill | 신규/미분류 note에 local/remote LLM, 필요 시 Claude |
+| `secondbrain-agent link-notes` | note-to-note semantic edge 생성 및 graph export | 미완료 source note에 remote LLM, 필요 시 Claude |

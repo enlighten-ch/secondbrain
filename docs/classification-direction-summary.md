@@ -298,7 +298,8 @@ frontmatter 예:
 
 ```yaml
 semantic_links:
-  - target: "[[30_Resources/AI_Chat_Summaries/Related Note]]"
+  - target: "[[30_Resources/AI_Chat_Summaries/Related Note|Related Note]]"
+    target_path: "30_Resources/AI_Chat_Summaries/Related Note.md"
     relation: "supports"
     confidence: 0.84
     rationale: "Both notes describe remote LLM tunnel operation."
@@ -309,7 +310,7 @@ semantic_links:
 ```markdown
 ## 관련 노트
 
-- [[Related Note]] - supports - remote LLM tunnel 운영 절차가 연결됨
+- [[30_Resources/AI_Chat_Summaries/Related Note|Related Note]] - supports - remote LLM tunnel 운영 절차가 연결됨
 - [[Another Note]] - contrasts - local Ollama 운영 방식과 비교됨
 ```
 

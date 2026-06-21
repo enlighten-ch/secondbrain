@@ -210,6 +210,8 @@ secondbrain-agent process --limit 5
 
 summary note의 frontmatter `title`, 본문 첫 H1, 파일명은 동일한 note title을 기준으로 생성한다. 예를 들어 `Conversation Title - Summary.md` 형태가 된다. 장기 지식 후보와 Permanent Note 후보는 원본 raw note를 다시 열지 않고도 재사용할 수 있도록 개념, 절차, 제약, 예시, caveat를 포함한 self-contained 내용으로 생성한다.
 
+실제 실행 중에는 전체 raw note 진행률과 현재 note 진행률을 함께 출력한다. stage는 `raw note import`, `분석 중`, `summary LLM 처리중`, `action item 추출중`, `local classification 처리중`, `summary note 저장중`, `저장/로그 완료` 순서로 표시되며 전체 진행률 기준 남은 예상시간도 함께 표시한다.
+
 결과:
 
 ```text
@@ -298,10 +300,16 @@ classification:
 LLM prompt는 모든 configured axis에 대해 반드시 하나의 분류 결과를 내도록 강제한다.
 Project와 Area는 독립 축이므로 하나의 note가 두 축에 동시에 속할 수 있다.
 
-remote LLM confidence >= 0.82이고 Claude 비활성
-→ 해당 axis를 즉시 자동 링크
+remote LLM이 모든 configured axis를 기존 domain에 confidence >= 0.82로 분류하고 local gate가 shallow/simple로 판단
+→ Claude API를 호출하지 않고 즉시 자동 링크
 
-한 축만 high confidence이거나 confidence가 섞여 있음
+note가 simple / shallow / low-importance이고 local gate가 충분하다고 판단
+→ Claude API를 호출하지 않고 local 분류 결과만 반영
+
+새 domain 생성, policy 판단, 중요한 구조 판단이 필요함
+→ Claude API escalation으로 각 axis와 governance 판단을 다시 평가
+
+한 축만 high confidence이거나 confidence가 섞여 있고 note가 중요하거나 깊이가 있음
 → Claude API escalation으로 각 axis를 다시 평가
 
 Claude가 특정 axis를 high confidence existing domain으로 판단
@@ -330,11 +338,20 @@ area_links:
 classification_status: linked
 classification_method: claude_escalated
 classification_confidence: 0.91
+classification_complexity: moderate
+classification_importance: medium
+classification_depth: moderate
+classification_ambiguity: low
+classification_escalate_to_claude: false
 ```
 
 본문에는 `## 프로젝트 연결` section이 갱신된다.
 
 `classify-notes`는 이미 분류되어 재분류 대상에서 제외되는 note도 `project_links` / `area_links`를 확인해 stale scalar field를 보정한다. 예를 들어 과거 note가 `area_links`는 가지고 있지만 `area: unknown`으로 남아 있으면, 연결된 Area note title을 기준으로 `area`를 동기화한다.
+
+또한 `classify-notes`는 새로 도입된 linker metadata가 없는 오래된 summary note를 보강한다. LLM 없이 채울 수 있는 `linker_summary`, `key_claims`, `decisions`, `action_items`, `concepts`, `temporal_context`, `has_decision`, `has_action_items` 등은 본문 section과 기존 frontmatter에서 backfill한다. 이미 `linked`, `candidate`, `needs_review` 상태인 note는 `classification_depth`, `classification_importance`, `linker_mode`, `semantic_density` 같은 판단 필드를 채우기 위해 local LLM에 다시 보내지 않는다.
+
+실제 실행 중에는 전체 note 진행률과 현재 note 진행률을 함께 출력한다. stage는 `노트 로드`, `분석 중`, `local LLM 처리중`, `escalate 결정`, `claude 응답 대기중`, `claude 응답 완료`, `저장/로그 완료` 순서로 표시되며 전체 진행률 기준 남은 예상시간도 함께 표시한다.
 
 ### 5.4 Review Categories
 

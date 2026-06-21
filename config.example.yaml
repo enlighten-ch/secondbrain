@@ -149,7 +149,7 @@ classification:
   escalation:
     enabled: true
     provider: "claude"
-    model: "claude-3-5-sonnet-latest"
+    model: "claude-opus-4-8"
     timeout_seconds: 300
     max_output_tokens: 2048
     include_domain_metadata: true
@@ -167,6 +167,37 @@ linker:
   link_candidates_dir: "00_Inbox/Link_Candidates"
   reviews_dir: "_Agent/Reviews"
   max_candidates: 25
+  # Prompt character budget for the local/remote linker LLM. If the source +
+  # candidate payload exceeds this, lowest-ranked candidates are dropped before
+  # the LLM call to avoid context-window truncation and invalid JSON responses.
+  max_prompt_chars: 24000
+  # Command-scoped cache budget for extracted note representations.
+  # Set to 0 to disable caching if memory is constrained.
+  representation_cache_max_mb: 64
+  # When true, high-confidence semantic links are projected into the source note
+  # as semantic_links frontmatter and a "관련 노트" section.
+  write_obsidian: false
+  # Link candidate notes are disabled by default. Ambiguous links should usually
+  # escalate to Claude or remain graph_only rather than filling the inbox.
+  candidates:
+    enabled: false
+  # Optional Claude escalation for ambiguous or high-value source notes.
+  # Uses the Anthropic settings from classification.escalation.
+  escalation:
+    enabled: true
+    # Keep automatic escalation conservative. Turn this on only when ambiguous
+    # candidate links should be reviewed by Claude.
+    on_candidate: false
+    candidate_requires_high_value: true
+    # When true, high-value notes with no confirmed remote links escalate to Claude.
+    # This can be expensive across large vaults, so the default is false.
+    on_high_value_no_links: false
+    high_value_linker_modes:
+      - architecture_linking
+      - decision_chain
+      - research_synthesis
+    high_value_salience:
+      - critical
   target_dirs:
     - "30_Resources/AI_Chat_Summaries"
     - "30_Resources/Syntheses"
@@ -182,6 +213,14 @@ linker:
   thresholds:
     auto_link: 0.82
     candidate: 0.60
+  # Project most non-weak semantic links into Obsidian once confidence reaches
+  # this threshold. Excluded relations remain graph-only even at high confidence.
+  relation_auto_link_default_threshold: 0.60
+  relation_auto_link_excluded:
+    - weak_semantic_similarity
+  # Optional per-relation overrides.
+  relation_auto_link_thresholds:
+    supports_concept: 0.60
   allowed_relations:
     - supports
     - extends

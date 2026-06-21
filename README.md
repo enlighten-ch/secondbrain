@@ -173,6 +173,7 @@ For each unprocessed raw note:
 
 - **Privacy check**: If the conversation triggers sensitivity detection and `privacy.skip_if_sensitive: true` is set, a [Needs_Review](#privacy-and-needs_review-behavior) note is written instead of a summary.
 - **Summarization**: The LLM generates a Korean-section summary note with: 핵심 요약, 중요한 인사이트, 실행할 일, 프로젝트 연결, 장기 지식 후보, Permanent Note 후보. Long-term knowledge and permanent note candidate sections are prompted to be self-contained so they can be reused without reopening the raw note.
+- **Progress**: Real runs print overall and current-note progress bars with an ETA. Stages include raw note import, analysis, summary LLM processing, action item extraction, local classification, note writing, and final write/log completion.
 - **Title metadata**: Summary note frontmatter `title`, H1, and filename are written from the same note title, for example `Conversation Title - Summary.md`.
 - **Classification**: Each conversation is classified with project, area, tags, note_type, permanent_candidate, sensitivity, and confidence.
 - **Bidirectional linking**: The raw note frontmatter is updated with `status: processed`, `summary_note`, `processed_at`, and `sensitivity`. The summary note links back to the raw note.
@@ -238,8 +239,10 @@ Initial policy:
 The LLM prompt requires one classification result for every configured axis.
 Each axis is evaluated independently, so Project and Area can both be assigned.
 
-remote confidence >= 0.82 on any axis      -> auto-link that axis when Claude is disabled
-mixed or incomplete axis confidence        -> escalate to Claude
+remote confidence >= 0.82 on every existing-domain axis and local gate says shallow/simple -> auto-link without Claude
+simple / shallow / low-importance note     -> accept local classification without Claude
+new domain proposal or policy judgment     -> escalate to Claude
+mixed or incomplete important classification -> escalate to Claude
 Claude high confidence existing domain     -> auto-link that axis
 Claude high confidence new domain          -> create that domain note and link it immediately
 Claude medium confidence new domain        -> write category candidate
@@ -260,7 +263,9 @@ secondbrain-agent classify-notes --limit 20 --dry-run
 secondbrain-agent classify-notes --limit 20
 ```
 
-`--dry-run` lists target notes and catalog size without calling any LLM. The real run uses the configured remote LLM as the primary classifier and Claude for escalation.
+`--dry-run` lists target notes and catalog size without calling any LLM. The real run uses the configured remote LLM as the primary classifier. Claude is used only when the local classification gate says deeper analysis, new-domain governance, or policy judgment is needed.
+
+During a real run, `classify-notes` prints per-note and overall progress bars with an ETA. Stages include note loading, analysis, local LLM processing, escalation decision, Claude wait/response when needed, and final write/log completion.
 
 When a note is linked, the agent updates frontmatter:
 
@@ -274,9 +279,16 @@ area_links:
 classification_status: linked
 classification_method: claude_escalated
 classification_confidence: 0.91
+classification_complexity: moderate
+classification_importance: medium
+classification_depth: moderate
+classification_ambiguity: low
+classification_escalate_to_claude: false
 ```
 
 `classify-notes` also repairs stale scalar axis fields from existing link fields. For example, if an older note already has `area_links` but still says `area: unknown`, the command syncs `area` from the linked Area note even when the note is skipped for reclassification.
+
+The command also backfills deterministic linker retrieval fields on older notes, including `linker_summary`, `key_claims`, `decisions`, `action_items`, `concepts`, `temporal_context`, and boolean decision/action flags. Already classified notes are not sent back through the local LLM just to fill newer judgment fields such as `classification_depth` or `linker_mode`.
 
 ### Review category candidates
 
