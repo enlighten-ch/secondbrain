@@ -341,6 +341,24 @@ class TestLinkerCommands:
         fm, body = read_note(source)
         fm["linking_status"] = "completed"
         write_note(source, fm, body)
+        vault = Path(cfg["obsidian"]["vault_path"])
+        graph_dir = vault / "_Agent" / "Graph"
+        graph_dir.mkdir(parents=True)
+        (graph_dir / "semantic_edges.jsonl").write_text(
+            json.dumps(
+                {
+                    "source": "summaries/source.md",
+                    "target": "summaries/target.md",
+                    "relation": "supports",
+                    "confidence": 0.92,
+                    "rationale": "Existing graph edge from an earlier run.",
+                    "status": "linked",
+                    "created_at": "2026-06-22T00:00:00+00:00",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
         with patch(
             "secondbrain_agent.cli._build_llm_provider",
@@ -360,6 +378,10 @@ class TestLinkerCommands:
         assert result.exit_code == 0, result.output
         assert "[skip linked] summaries/source.md" in result.output
         assert "Done: 0 note(s) linked; 1 skipped_completed." in result.output
+        assert "Knowledge graph snapshot updated:" in result.output
+        graph = json.loads((graph_dir / "knowledge_graph.json").read_text(encoding="utf-8"))
+        assert len(graph["nodes"]) == 2
+        assert graph["edges"][0]["source"] == "summaries/source.md"
 
     def test_link_notes_builds_claude_provider_only_when_escalating(self, tmp_path: Path):
         cfg, config_path = self._cfg_with_linker(tmp_path)

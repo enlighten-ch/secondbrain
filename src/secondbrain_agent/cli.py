@@ -1583,6 +1583,9 @@ def link_notes(
         source_notes = all_notes[: limit if limit is not None else None]
     if not source_notes:
         click.echo("No eligible notes found for linking.")
+        if not dry_run:
+            snapshot = write_knowledge_graph_snapshot(vault_path, graph_dir, all_notes)
+            click.echo(f"Knowledge graph snapshot updated: {snapshot}")
         return
     skipped_completed: list[Path] = []
     if not force:
@@ -1597,6 +1600,9 @@ def link_notes(
             click.echo(f"  [skip linked] {skipped.relative_to(vault_path)} (linking_status=completed)")
     if not source_notes:
         click.echo(f"Done: 0 note(s) linked; {len(skipped_completed)} skipped_completed.")
+        if not dry_run:
+            snapshot = write_knowledge_graph_snapshot(vault_path, graph_dir, all_notes)
+            click.echo(f"Knowledge graph snapshot updated: {snapshot}")
         return
 
     provider = _build_llm_provider(cfg)
@@ -1720,7 +1726,8 @@ def link_notes(
         progress("저장/로그 완료", 100)
 
     if not dry_run:
-        write_knowledge_graph_snapshot(vault_path, graph_dir, all_notes, all_links)
+        snapshot = write_knowledge_graph_snapshot(vault_path, graph_dir, all_notes, all_links)
+        click.echo(f"Knowledge graph snapshot updated: {snapshot}")
 
     click.echo(
         f"Done: {len(source_notes)} note(s) linked; "
