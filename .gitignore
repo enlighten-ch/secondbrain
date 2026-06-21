@@ -1,6 +1,7 @@
 .env
 config.yaml
 .venv/
+node_modules/
 .vscode/
 __pycache__/
 *.pyc
@@ -8,6 +9,7 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 dist/
+**/dist/
 build/
 .coverage
 imports/
@@ -16,3 +18,4 @@ imports/*.zip
 imports/.manifest.json
 tests/test_ralph_runner.py
 scripts/ralph/.last-branch
+visualizer/tmp/
