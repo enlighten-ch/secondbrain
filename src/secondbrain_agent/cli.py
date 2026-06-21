@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,9 +29,13 @@ from secondbrain_agent.linker import (
     ALLOWED_RELATIONS,
     DEFAULT_EXCLUDED_DIRS as LINKER_DEFAULT_EXCLUDED_DIRS,
     DEFAULT_TARGET_DIRS as LINKER_DEFAULT_TARGET_DIRS,
+    RepresentationCache,
     apply_link_feedback as apply_semantic_link_feedback,
     apply_obsidian_links,
     link_note,
+    mark_linking_completed,
+    note_linking_completed,
+    project_graph_links_to_obsidian,
     target_note_paths as linker_target_note_paths,
     write_graph_events,
     write_knowledge_graph_snapshot,
@@ -41,10 +46,12 @@ from secondbrain_agent.domain_linking import (
     apply_feedback as apply_category_feedback,
     apply_link_decision,
     apply_policy as apply_classification_policy,
+    backfill_linker_metadata_fields,
     axes_from_config,
     build_domain_catalog,
     candidate_summary_notes,
     classify_note,
+    read_note,
     read_feedback_context,
     review_categories as write_category_review,
     review_policy as write_policy_review,
@@ -78,6 +85,17 @@ from secondbrain_agent.permanent_candidate import (
 )
 from secondbrain_agent.synthesizer import KnowledgeSynthesizer, write_synthesis_note
 from secondbrain_agent.vault_search import VaultSearch
+
+
+class _LazyLLMProvider(LLMProvider):
+    def __init__(self, factory) -> None:
+        self._factory = factory
+        self._provider: LLMProvider | None = None
+
+    def complete(self, prompt: str) -> str:
+        if self._provider is None:
+            self._provider = self._factory()
+        return self._provider.complete(prompt)
 
 
 @dataclass(frozen=True)
@@ -436,13 +454,168 @@ def _linker_allowed_relations(linker_cfg: dict) -> list[str]:
     return [str(value) for value in values]
 
 
+def _linker_cache_max_bytes(linker_cfg: dict) -> int:
+    value = linker_cfg.get("representation_cache_max_mb", 64)
+    try:
+        mb = float(value)
+    except (TypeError, ValueError) as exc:
+        raise click.ClickException(
+            "Invalid config value: linker.representation_cache_max_mb must be a number."
+        ) from exc
+    if mb <= 0:
+        return 0
+    return int(mb * 1024 * 1024)
+
+
+def _linker_max_prompt_chars(linker_cfg: dict) -> int | None:
+    value = linker_cfg.get("max_prompt_chars")
+    if value in (None, ""):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise click.ClickException(
+            "Invalid config value: linker.max_prompt_chars must be an integer."
+        ) from exc
+    return parsed if parsed > 0 else None
+
+
+def _linker_write_obsidian(linker_cfg: dict) -> bool:
+    value = linker_cfg.get("write_obsidian", False)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "yes", "1", "on"}:
+            return True
+        if normalized in {"false", "no", "0", "off"}:
+            return False
+    raise click.ClickException("Invalid config value: linker.write_obsidian must be a boolean.")
+
+
+def _linker_relation_auto_link_thresholds(linker_cfg: dict) -> dict[str, float]:
+    values = linker_cfg.get("relation_auto_link_thresholds", {"supports_concept": 0.60})
+    if values in (None, ""):
+        return {}
+    if not isinstance(values, dict):
+        raise click.ClickException(
+            "Invalid config value: linker.relation_auto_link_thresholds must be a map."
+        )
+    thresholds: dict[str, float] = {}
+    for relation, threshold in values.items():
+        try:
+            thresholds[str(relation).strip()] = float(threshold)
+        except (TypeError, ValueError) as exc:
+            raise click.ClickException(
+                "Invalid config value: linker.relation_auto_link_thresholds values must be numbers."
+            ) from exc
+    return thresholds
+
+
+def _linker_relation_auto_link_default_threshold(linker_cfg: dict) -> float | None:
+    value = linker_cfg.get("relation_auto_link_default_threshold")
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise click.ClickException(
+            "Invalid config value: linker.relation_auto_link_default_threshold must be a number."
+        ) from exc
+
+
+def _linker_relation_auto_link_excluded(linker_cfg: dict) -> list[str]:
+    values = linker_cfg.get("relation_auto_link_excluded", ["weak_semantic_similarity"])
+    if values in (None, ""):
+        return []
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, list):
+        raise click.ClickException(
+            "Invalid config value: linker.relation_auto_link_excluded must be a list."
+        )
+    return [str(value) for value in values if str(value).strip()]
+
+
+def _linker_candidates_enabled(linker_cfg: dict) -> bool:
+    candidates = linker_cfg.get("candidates") or {}
+    if not isinstance(candidates, dict):
+        raise click.ClickException("Invalid config value: linker.candidates must be a map.")
+    value = candidates.get("enabled", False)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "yes", "1", "on"}:
+            return True
+        if normalized in {"false", "no", "0", "off"}:
+            return False
+    raise click.ClickException("Invalid config value: linker.candidates.enabled must be a boolean.")
+
+
+def _linker_escalation_config(linker_cfg: dict) -> dict[str, object]:
+    escalation = linker_cfg.get("escalation") or {}
+    if not isinstance(escalation, dict):
+        raise click.ClickException("Invalid config value: linker.escalation must be a map.")
+    modes = escalation.get(
+        "high_value_linker_modes",
+        ["architecture_linking", "decision_chain", "research_synthesis"],
+    )
+    salience = escalation.get("high_value_salience", ["high", "critical"])
+    if isinstance(modes, str):
+        modes = [modes]
+    if isinstance(salience, str):
+        salience = [salience]
+    if not isinstance(modes, list):
+        raise click.ClickException(
+            "Invalid config value: linker.escalation.high_value_linker_modes must be a list."
+        )
+    if not isinstance(salience, list):
+        raise click.ClickException(
+            "Invalid config value: linker.escalation.high_value_salience must be a list."
+        )
+    return {
+        "enabled": bool(escalation.get("enabled", False)),
+        "on_candidate": bool(escalation.get("on_candidate", True)),
+        "candidate_requires_high_value": bool(
+            escalation.get("candidate_requires_high_value", False)
+        ),
+        "on_high_value_no_links": bool(escalation.get("on_high_value_no_links", True)),
+        "high_value_linker_modes": [str(value) for value in modes if str(value).strip()],
+        "high_value_salience": [str(value) for value in salience if str(value).strip()],
+    }
+
+
 def _linker_settings(linker_cfg: dict) -> dict[str, object]:
     thresholds = _linker_thresholds(linker_cfg)
+    cache_max_bytes = _linker_cache_max_bytes(linker_cfg)
+    escalation = _linker_escalation_config(linker_cfg)
+    relation_thresholds = _linker_relation_auto_link_thresholds(linker_cfg)
+    relation_default = _linker_relation_auto_link_default_threshold(linker_cfg)
+    relation_excluded = _linker_relation_auto_link_excluded(linker_cfg)
     return {
         "linker.graph_dir": linker_cfg.get("graph_dir", "_Agent/Graph"),
         "linker.link_candidates_dir": linker_cfg.get(
             "link_candidates_dir",
             "00_Inbox/Link_Candidates",
+        ),
+        "linker.max_candidates": linker_cfg.get("max_candidates", 25),
+        "linker.max_prompt_chars": _linker_max_prompt_chars(linker_cfg) or "(none)",
+        "linker.representation_cache_max_mb": round(cache_max_bytes / 1024 / 1024, 2),
+        "linker.write_obsidian": _linker_write_obsidian(linker_cfg),
+        "linker.candidates.enabled": _linker_candidates_enabled(linker_cfg),
+        "linker.relation_auto_link_thresholds": ", ".join(
+            f"{key}={value:g}" for key, value in relation_thresholds.items()
+        ) or "(none)",
+        "linker.relation_auto_link_default_threshold": (
+            f"{relation_default:g}" if relation_default is not None else "(none)"
+        ),
+        "linker.relation_auto_link_excluded": ", ".join(relation_excluded) or "(none)",
+        "linker.escalation": (
+            f"enabled={escalation['enabled']}, "
+            f"on_candidate={escalation['on_candidate']}, "
+            f"candidate_requires_high_value={escalation['candidate_requires_high_value']}, "
+            f"on_high_value_no_links={escalation['on_high_value_no_links']}"
         ),
         "linker.thresholds": ", ".join(
             f"{key}={value}" for key, value in thresholds.items()
@@ -587,16 +760,37 @@ def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
     errors: list[str] = []
 
     classifier_cfg = cfg.get("classification", {}) or {}
+    total_targets = len(targets)
+    progress_started_at = time.monotonic()
 
-    for target in targets:
+    for target_index, target in enumerate(targets):
         conv = target.conv
         total += 1
         raw_note_path = target.raw_note_path or raw_notes_dir / conversation_filename(conv)
         summary_path = summary_notes_dir / summary_note_filename(conv)
         review_stem = safe_filename(f"{conv.source}_{conv.source_id}_needs_review")
         planned_review_path = needs_review_dir / f"{review_stem}.md"
+
+        def progress(stage: str, percent: int, *, item_path: Path = raw_note_path, item_index: int = target_index) -> None:
+            if dry_run:
+                return
+            click.echo(
+                _format_operation_progress(
+                    "요약진행",
+                    item_path.relative_to(vault_path) if item_path.is_relative_to(vault_path) else item_path,
+                    stage,
+                    percent,
+                    item_index=item_index,
+                    total_items=total_targets,
+                    elapsed_seconds=time.monotonic() - progress_started_at,
+                    item_label="노트",
+                )
+            )
+
+        progress("raw note import", 5)
         sensitivity = privacy_filter.check_conversation(conv)
         sensitivity_label = "high" if sensitivity.is_sensitive else "low"
+        progress("분석 중", 15)
 
         if skip_if_sensitive and sensitivity.is_sensitive:
             review_required += 1
@@ -623,6 +817,7 @@ def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
                     )
                 output_paths[-1] = str(actual_review_path)
                 click.echo(f"  [needs review] {conv.title!r} → {actual_review_path.name}")
+                progress("review note 저장 완료", 100)
             continue
 
         if summary_path.exists():
@@ -630,6 +825,7 @@ def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
                 update_raw_note_processed(raw_note_path, summary_path)
             skipped += 1
             click.echo(f"  [skip] {conv.title!r} (summary exists)")
+            progress("기존 summary 확인 완료", 100)
             continue
 
         if dry_run:
@@ -651,13 +847,17 @@ def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
                 if sensitivity.is_sensitive
                 else conv
             )
+            progress("summary LLM 처리중", 35)
             summary_result = summarize_conversation_with_metadata(llm_conv, provider)
+            progress("action item 추출중", 55)
             action_items = ActionItemExtractor(provider).extract(llm_conv)
+            progress("local classification 처리중", 70)
             classification = Classifier(
                 provider,
                 projects=classifier_cfg.get("projects") or [],
                 areas=classifier_cfg.get("areas") or [],
             ).classify(llm_conv)
+            progress("summary note 저장중", 90)
             written_summary_path = write_summary_note(
                 conv,
                 summary_result.markdown_summary,
@@ -674,6 +874,7 @@ def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
                     sensitivity=sensitivity_label,
                 )
             click.echo(f"  [done] {conv.title!r}")
+            progress("저장/로그 완료", 100)
             summarized += 1
             output_paths.append(str(written_summary_path))
         except Exception as exc:
@@ -695,6 +896,7 @@ def process(ctx: click.Context, dry_run: bool, limit: int | None) -> None:
                 )
             output_paths.append(str(review_path))
             click.echo(f"  [failed] {conv.title!r} → {review_path.name}")
+            progress("실패 review note 저장 완료", 100)
 
     if dry_run:
         click.echo(
@@ -947,8 +1149,10 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
     )
 
     catalog = build_domain_catalog(vault_path, axes=classification_axes)
+    target_notes = target_markdown_notes(vault_path, target_dirs, excluded_dirs)
     sync_updates: list[tuple[Path, dict[str, str]]] = []
-    for note_path in target_markdown_notes(vault_path, target_dirs, excluded_dirs):
+    metadata_updates: list[tuple[Path, list[str]]] = []
+    for note_path in target_notes:
         updates = sync_axis_fields_from_links(
             note_path,
             catalog,
@@ -957,12 +1161,20 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
         )
         if updates:
             sync_updates.append((note_path, updates))
+        fields = backfill_linker_metadata_fields(note_path, dry_run=dry_run)
+        if fields:
+            metadata_updates.append((note_path, fields))
 
     for note_path, updates in sync_updates:
         rel = note_path.relative_to(vault_path)
         update_text = ", ".join(f"{key}={value}" for key, value in updates.items())
         prefix = "[would sync]" if dry_run else "[sync]"
         click.echo(f"  {prefix} {rel} {update_text}")
+
+    for note_path, fields in metadata_updates:
+        rel = note_path.relative_to(vault_path)
+        prefix = "[would backfill]" if dry_run else "[backfill]"
+        click.echo(f"  {prefix} {rel} {', '.join(fields)}")
 
     notes = candidate_summary_notes(
         vault_path,
@@ -973,7 +1185,18 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
     if not notes:
         if sync_updates:
             changed = "would sync" if dry_run else "synced"
-            click.echo(f"\nDone: {len(sync_updates)} note(s) {changed}; no notes found for classification.")
+            click.echo(
+                f"\nDone: {len(sync_updates)} note(s) {changed}; "
+                f"{len(metadata_updates)} note(s) metadata backfilled; "
+                "no notes found for classification."
+            )
+            return
+        if metadata_updates:
+            changed = "would backfill" if dry_run else "backfilled"
+            click.echo(
+                f"\nDone: {len(metadata_updates)} note(s) {changed}; "
+                "no notes found for classification."
+            )
             return
         click.echo("No notes found for classification.")
         return
@@ -1011,7 +1234,23 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
     linked = 0
     candidates = 0
     review = 0
-    for note_path in notes:
+    total_notes = len(notes)
+    started_at = time.monotonic()
+    for index, note_path in enumerate(notes):
+        rel = note_path.relative_to(vault_path)
+
+        def progress(stage: str, percent: int, *, rel_path: Path = rel, note_index: int = index) -> None:
+            click.echo(
+                _format_classification_progress(
+                    rel_path,
+                    stage,
+                    percent,
+                    note_index=note_index,
+                    total_notes=total_notes,
+                    elapsed_seconds=time.monotonic() - started_at,
+                )
+            )
+
         decision = classify_note(
             note_path,
             catalog,
@@ -1019,9 +1258,9 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
             axes=classification_axes,
             claude_provider=claude_provider,
             feedback_context=feedback_context,
+            progress_callback=progress,
             **thresholds,
         )
-        rel = note_path.relative_to(vault_path)
         if decision.status == "linked":
             links = apply_link_decision(
                 note_path,
@@ -1096,9 +1335,15 @@ def classify_notes(ctx: click.Context, dry_run: bool, limit: int | None) -> None
                         if decision.linker_strategy
                         else None
                     ),
+                    "classification_gate": (
+                        decision.classification_gate.to_frontmatter()
+                        if decision.classification_gate
+                        else None
+                    ),
                     "rationale": decision.rationale,
                 },
             )
+        progress("저장/로그 완료", 100)
 
     verb = "would classify" if dry_run else "classified"
     click.echo(
@@ -1167,6 +1412,18 @@ def _format_classification_result(
                 + (", ".join(strategy.relation_priors) if strategy.relation_priors else "(none)"),
             ]
         )
+    gate = getattr(decision, "classification_gate", None)
+    if gate is not None:
+        lines.extend(
+            [
+                "Classification gate:",
+                f"  - complexity: {gate.complexity}",
+                f"  - importance: {gate.importance}",
+                f"  - depth: {gate.depth}",
+                f"  - ambiguity: {gate.ambiguity_level}",
+                f"  - escalate_to_claude: {gate.escalate_to_claude}",
+            ]
+        )
     if outputs:
         lines.extend(["결과:", *[f"  - {output}" for output in outputs if output]])
     lines.append("Rationale:")
@@ -1185,13 +1442,86 @@ def _format_classification_result(
     return "\n".join(lines) + "\n"
 
 
+def _format_classification_progress(
+    note_path: Path,
+    stage: str,
+    note_percent: int,
+    *,
+    note_index: int,
+    total_notes: int,
+    elapsed_seconds: float | None = None,
+) -> str:
+    return _format_operation_progress(
+        "분류진행",
+        note_path,
+        stage,
+        note_percent,
+        item_index=note_index,
+        total_items=total_notes,
+        elapsed_seconds=elapsed_seconds,
+        item_label="노트",
+    )
+
+
+def _format_operation_progress(
+    label: str,
+    item_path: Path,
+    stage: str,
+    item_percent: int,
+    *,
+    item_index: int,
+    total_items: int,
+    elapsed_seconds: float | None = None,
+    item_label: str = "항목",
+) -> str:
+    clamped_note = max(0, min(100, int(item_percent)))
+    safe_total = max(1, int(total_items))
+    completed_notes = max(0, min(item_index, safe_total))
+    overall_percent = int(((completed_notes + clamped_note / 100) / safe_total) * 100)
+    overall_percent = max(0, min(100, overall_percent))
+    eta = _progress_eta(overall_percent, elapsed_seconds)
+    return (
+        f"[{label}] "
+        f"전체 {_progress_bar(overall_percent)} {overall_percent:3d}% "
+        f"({min(item_index + 1, safe_total)}/{safe_total}) "
+        f"남은시간 {eta} | "
+        f"{item_label} {_progress_bar(clamped_note)} {clamped_note:3d}% "
+        f"{stage} | {item_path}"
+    )
+
+
+def _progress_bar(percent: int, *, width: int = 20) -> str:
+    clamped = max(0, min(100, int(percent)))
+    filled = int(round(width * clamped / 100))
+    return "[" + "#" * filled + "-" * (width - filled) + "]"
+
+
+def _progress_eta(overall_percent: int, elapsed_seconds: float | None) -> str:
+    if elapsed_seconds is None or elapsed_seconds < 0 or overall_percent <= 0:
+        return "--:--"
+    if overall_percent >= 100:
+        return "00:00"
+    estimated_total = elapsed_seconds / (overall_percent / 100)
+    remaining = max(0, int(round(estimated_total - elapsed_seconds)))
+    return _format_duration(remaining)
+
+
+def _format_duration(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
 @main.command(name="link-notes")
 @click.option("--note", "note_path", default=None, help="Specific note path to link.")
 @click.option("--limit", type=int, default=None, help="Maximum source notes to process.")
 @click.option("--dry-run", is_flag=True, help="Preview links without writing files.")
 @click.option("--json-report", is_flag=True, help="Print a machine-readable JSON report.")
-@click.option("--write-obsidian", is_flag=True, help="Project strong links into Obsidian notes.")
 @click.option("--include-sensitive", is_flag=True, help="Include sensitivity: high notes.")
+@click.option("--force", is_flag=True, help="Re-link notes even when linking_status is completed.")
 @click.pass_context
 def link_notes(
     ctx: click.Context,
@@ -1199,8 +1529,8 @@ def link_notes(
     limit: int | None,
     dry_run: bool,
     json_report: bool,
-    write_obsidian: bool,
     include_sensitive: bool,
+    force: bool,
 ) -> None:
     """Create semantic note-to-note links and graph exports."""
     cfg = ctx.obj["cfg"]
@@ -1209,11 +1539,19 @@ def link_notes(
     excluded_dirs = _linker_excluded_dirs(linker_cfg)
     allowed_relations = _linker_allowed_relations(linker_cfg)
     thresholds = _linker_thresholds(linker_cfg)
+    escalation_cfg = _linker_escalation_config(linker_cfg)
+    write_obsidian = _linker_write_obsidian(linker_cfg)
+    link_candidates_enabled = _linker_candidates_enabled(linker_cfg)
+    relation_auto_link_thresholds = _linker_relation_auto_link_thresholds(linker_cfg)
+    relation_auto_link_default_threshold = _linker_relation_auto_link_default_threshold(linker_cfg)
+    relation_auto_link_excluded = _linker_relation_auto_link_excluded(linker_cfg)
+    max_prompt_chars = _linker_max_prompt_chars(linker_cfg)
     max_candidates = _required_int(
         linker_cfg,
         "max_candidates",
         "linker",
     ) if "max_candidates" in linker_cfg else 25
+    cache_max_bytes = _linker_cache_max_bytes(linker_cfg)
     _print_run_settings(
         ctx,
         "link-notes",
@@ -1221,8 +1559,8 @@ def link_notes(
             "dry_run": dry_run,
             "limit": limit if limit is not None else "(none)",
             "note": note_path or "(all eligible)",
-            "write_obsidian": write_obsidian,
             "include_sensitive": include_sensitive,
+            "force": force,
             "target_dirs": ", ".join(target_dirs),
             "excluded_dirs": ", ".join(excluded_dirs),
             **_linker_settings(linker_cfg),
@@ -1246,10 +1584,30 @@ def link_notes(
     if not source_notes:
         click.echo("No eligible notes found for linking.")
         return
+    skipped_completed: list[Path] = []
+    if not force:
+        pending_notes = []
+        for source in source_notes:
+            if note_linking_completed(source):
+                skipped_completed.append(source)
+            else:
+                pending_notes.append(source)
+        source_notes = pending_notes
+        for skipped in skipped_completed:
+            click.echo(f"  [skip linked] {skipped.relative_to(vault_path)} (linking_status=completed)")
+    if not source_notes:
+        click.echo(f"Done: 0 note(s) linked; {len(skipped_completed)} skipped_completed.")
+        return
 
     provider = _build_llm_provider(cfg)
+    claude_provider = (
+        _LazyLLMProvider(lambda: _build_anthropic_provider(cfg))
+        if bool(escalation_cfg["enabled"])
+        else None
+    )
     report = {
         "scanned_notes": len(all_notes),
+        "skipped_completed": [str(path.relative_to(vault_path)) for path in skipped_completed],
         "processed_notes": [],
         "linked": 0,
         "candidate": 0,
@@ -1259,7 +1617,30 @@ def link_notes(
     if dry_run:
         click.echo("Linker dry-run\n")
 
-    for source in source_notes:
+    total_sources = len(source_notes)
+    link_started_at = time.monotonic()
+    representation_cache = (
+        RepresentationCache(cache_max_bytes)
+        if cache_max_bytes > 0
+        else None
+    )
+    for source_index, source in enumerate(source_notes):
+        rel_source = source.relative_to(vault_path)
+
+        def progress(stage: str, percent: int, *, rel_path: Path = rel_source, item_index: int = source_index) -> None:
+            click.echo(
+                _format_operation_progress(
+                    "링크진행",
+                    rel_path,
+                    stage,
+                    percent,
+                    item_index=item_index,
+                    total_items=total_sources,
+                    elapsed_seconds=time.monotonic() - link_started_at,
+                    item_label="노트",
+                )
+            )
+
         result = link_note(
             source,
             vault_path,
@@ -1270,12 +1651,43 @@ def link_notes(
             candidate_threshold=thresholds["candidate_threshold"],
             write_obsidian=write_obsidian,
             allowed_relations=allowed_relations,
+            progress_callback=progress,
+            representation_cache=representation_cache,
+            claude_provider=claude_provider,
+            escalation_enabled=bool(escalation_cfg["enabled"]),
+            escalate_on_candidate=bool(escalation_cfg["on_candidate"]),
+            candidate_requires_high_value=bool(escalation_cfg["candidate_requires_high_value"]),
+            escalate_on_high_value_no_links=bool(escalation_cfg["on_high_value_no_links"]),
+            high_value_linker_modes=escalation_cfg["high_value_linker_modes"],
+            high_value_salience=escalation_cfg["high_value_salience"],
+            link_candidates_enabled=link_candidates_enabled,
+            max_prompt_chars=max_prompt_chars,
+            relation_auto_link_thresholds=relation_auto_link_thresholds,
+            relation_auto_link_default_threshold=relation_auto_link_default_threshold,
+            relation_auto_link_excluded=relation_auto_link_excluded,
         )
         all_links.extend(result.links)
+        obsidian_related_links = []
         if not dry_run:
+            progress("graph/candidate 저장중", 97)
             write_graph_events(graph_dir, result.links)
-            apply_obsidian_links(source, result.links, dry_run=not write_obsidian)
-            write_link_candidates(vault_path, candidates_dir, result.links)
+            apply_obsidian_links(
+                source,
+                result.links,
+                dry_run=not write_obsidian,
+                relation_auto_link_thresholds=relation_auto_link_thresholds,
+                relation_auto_link_default_threshold=relation_auto_link_default_threshold,
+                relation_auto_link_excluded=relation_auto_link_excluded,
+            )
+            if write_obsidian:
+                obsidian_related_links = _read_note_related_links(source)
+            if link_candidates_enabled:
+                write_link_candidates(vault_path, candidates_dir, result.links)
+            mark_linking_completed(source, result)
+        else:
+            obsidian_related_links = _unique_output_strings(
+                link.target for link in result.links if link.write_to_obsidian
+            )
         counts = {
             "linked": len(result.linked),
             "candidate": len(result.candidate_links),
@@ -1288,17 +1700,31 @@ def link_notes(
             {
                 "source": str(source.relative_to(vault_path)),
                 "candidate_count": len(result.candidates),
+                "prompt_chars": result.prompt_chars,
+                "candidates_trimmed": result.candidates_trimmed,
+                "escalated": result.escalated,
+                "escalation_reason": result.escalation_reason,
                 "links": [link.to_event() for link in result.links],
+                "obsidian_related_links": obsidian_related_links,
                 "rejected_candidates": result.rejected_candidates,
             }
         )
-        click.echo(_format_linker_result(result, source.relative_to(vault_path), dry_run=dry_run))
+        click.echo(
+            _format_linker_result(
+                result,
+                source.relative_to(vault_path),
+                dry_run=dry_run,
+                obsidian_related_links=obsidian_related_links,
+            )
+        )
+        progress("저장/로그 완료", 100)
 
     if not dry_run:
         write_knowledge_graph_snapshot(vault_path, graph_dir, all_notes, all_links)
 
     click.echo(
         f"Done: {len(source_notes)} note(s) linked; "
+        f"{len(skipped_completed)} skipped_completed; "
         f"{report['linked']} linked, {report['candidate']} candidate, "
         f"{report['graph_only']} graph_only."
     )
@@ -1315,16 +1741,34 @@ def _resolve_vault_note(vault_path: Path, value: str) -> Path:
     return vault_path / path
 
 
-def _format_linker_result(result, note_path: Path, *, dry_run: bool) -> str:
+def _format_linker_result(
+    result,
+    note_path: Path,
+    *,
+    dry_run: bool,
+    obsidian_related_links: list[str] | None = None,
+) -> str:
     lines = [
         "[링크결과]",
         f"노트: {note_path}",
         f"후보 수: {len(result.candidates)}",
+        f"prompt chars: {result.prompt_chars}",
+        f"trimmed candidates: {result.candidates_trimmed}",
+        f"Claude escalation: {'yes' if result.escalated else 'no'}",
     ]
+    if result.escalation_reason:
+        lines.append(f"Escalation reason: {result.escalation_reason}")
+    related_links = obsidian_related_links or []
+    lines.append("Obsidian related_links:")
+    if related_links:
+        for link in related_links:
+            lines.append(f"  - {link}")
+    else:
+        lines.append("  - (none)")
     if not result.links:
-        lines.append("링크: (none)")
+        lines.append("Graph links: (none)")
         return "\n".join(lines) + "\n"
-    lines.append("링크:")
+    lines.append("Graph links:")
     for link in result.links:
         action = {
             "linked": "would_write_obsidian" if dry_run and link.write_to_obsidian else "write_obsidian" if link.write_to_obsidian else "graph_linked",
@@ -1342,6 +1786,33 @@ def _format_linker_result(result, note_path: Path, *, dry_run: bool) -> str:
             ]
         )
     return "\n".join(lines) + "\n"
+
+
+def _read_note_related_links(path: Path) -> list[str]:
+    fm, _ = read_note(path)
+    return _unique_output_strings(_list_output_strings(fm.get("related_links")))
+
+
+def _list_output_strings(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [str(item) for item in value if str(item).strip()]
+    return []
+
+
+def _unique_output_strings(values) -> list[str]:
+    seen = set()
+    result = []
+    for value in values:
+        text = str(value).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result
 
 
 @main.command(name="review-links")
@@ -1362,6 +1833,77 @@ def review_links(ctx: click.Context) -> None:
     )
     out_path = write_link_review_dashboard(vault_path, candidates_dir, review_path)
     click.echo(f"Link review written to: {out_path}")
+
+
+@main.command(name="sync-obsidian-links")
+@click.option("--dry-run", is_flag=True, help="Preview graph link projection without writing notes.")
+@click.pass_context
+def sync_obsidian_links(ctx: click.Context, dry_run: bool) -> None:
+    """Project existing semantic graph links into source Obsidian notes."""
+    cfg = ctx.obj["cfg"]
+    vault_path, linker_cfg, graph_dir, _, _ = _linker_paths(cfg)
+    _print_run_settings(
+        ctx,
+        "sync-obsidian-links",
+        {
+            "dry_run": dry_run,
+            "graph_dir": graph_dir,
+            "write_fields": "semantic_links, related_links, ## 관련 노트",
+            **_linker_settings(linker_cfg),
+        },
+    )
+    if not _linker_write_obsidian(linker_cfg):
+        click.echo("Done: 0 link(s) projected into 0 source note(s).")
+        click.echo("Obsidian projection is disabled by config: linker.write_obsidian=false.")
+        return
+    result = project_graph_links_to_obsidian(
+        vault_path,
+        graph_dir,
+        dry_run=dry_run,
+        relation_auto_link_thresholds=_linker_relation_auto_link_thresholds(linker_cfg),
+        relation_auto_link_default_threshold=_linker_relation_auto_link_default_threshold(linker_cfg),
+        relation_auto_link_excluded=_linker_relation_auto_link_excluded(linker_cfg),
+    )
+    action = "would project" if dry_run else "projected"
+    click.echo(
+        f"Done: {result['projected_links']} link(s) {action} "
+        f"into {result['source_notes']} source note(s)."
+    )
+    if not dry_run:
+        note_paths = linker_target_note_paths(
+            vault_path,
+            target_dirs=_linker_target_dirs(cfg, linker_cfg),
+            excluded_dirs=_linker_excluded_dirs(linker_cfg),
+        )
+        snapshot = write_knowledge_graph_snapshot(vault_path, graph_dir, note_paths)
+        click.echo(f"Knowledge graph snapshot updated: {snapshot}")
+
+
+@main.command(name="refresh-knowledge-graph")
+@click.pass_context
+def refresh_knowledge_graph(ctx: click.Context) -> None:
+    """Rebuild the machine-readable knowledge graph snapshot without editing notes."""
+    cfg = ctx.obj["cfg"]
+    vault_path, linker_cfg, graph_dir, _, _ = _linker_paths(cfg)
+    _print_run_settings(
+        ctx,
+        "refresh-knowledge-graph",
+        {
+            "graph_dir": graph_dir,
+            "read_from": graph_dir / "semantic_edges.jsonl",
+            "write_to": graph_dir / "knowledge_graph.json",
+            "writes_obsidian_notes": False,
+            **_linker_settings(linker_cfg),
+        },
+    )
+    note_paths = linker_target_note_paths(
+        vault_path,
+        target_dirs=_linker_target_dirs(cfg, linker_cfg),
+        excluded_dirs=_linker_excluded_dirs(linker_cfg),
+    )
+    snapshot = write_knowledge_graph_snapshot(vault_path, graph_dir, note_paths)
+    click.echo(f"Knowledge graph snapshot updated: {snapshot}")
+    click.echo("Obsidian notes were not modified.")
 
 
 @main.command(name="apply-link-feedback")

@@ -11,6 +11,7 @@ from secondbrain_agent.domain_linking import (
     apply_link_decision,
     apply_policy,
     axes_from_config,
+    backfill_linker_metadata_fields,
     build_domain_catalog,
     candidate_summary_notes,
     classify_note,
@@ -312,6 +313,215 @@ def test_classify_note_escalates_when_only_one_axis_is_confident(tmp_path: Path)
     assert '"candidate_field": "candidate_project"' in remote.prompts[0]
 
 
+def test_classify_note_skips_claude_when_remote_confident_on_all_axes(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
+    _write_note(vault / "20_Areas" / "Knowledge Management.md", {"title": "Knowledge Management"})
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
+        {"type": "ai-chat-summary", "title": "Secondbrain KG"},
+        "# Secondbrain KG\n\nBody",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+    remote = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.91,
+                    "rationale": "Project axis is clear.",
+                },
+                {
+                    "kind": "area",
+                    "title": "Knowledge Management",
+                    "confidence": 0.9,
+                    "rationale": "Area axis is clear.",
+                },
+            ],
+            "new_categories": [],
+            "classification_gate": {
+                "complexity": "moderate",
+                "importance": "medium",
+                "depth": "moderate",
+                "enough_information": True,
+                "ambiguity_level": "low",
+                "requires_policy_judgment": False,
+                "requires_new_domain_judgment": False,
+                "escalate_to_claude": False,
+                "rationale": "All axes are clear.",
+            },
+            "rationale": "Confident local classification.",
+        }
+    )
+    claude = FakeProvider({"matches": [], "new_categories": [], "rationale": "Should not run."})
+
+    decision = classify_note(summary, catalog, remote, claude_provider=claude)
+    apply_link_decision(summary, decision, catalog)
+    fm, _ = read_note(summary)
+
+    assert decision.status == "linked"
+    assert decision.method == "remote_auto"
+    assert len(remote.prompts) == 1
+    assert len(claude.prompts) == 0
+    assert fm["classification_complexity"] == "moderate"
+    assert fm["classification_depth"] == "moderate"
+    assert fm["classification_escalate_to_claude"] is False
+
+
+def test_classify_note_escalates_deep_high_importance_even_with_confident_axes(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
+    _write_note(vault / "20_Areas" / "Knowledge Management.md", {"title": "Knowledge Management"})
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
+        {"type": "ai-chat-summary", "title": "Architecture decision"},
+        "# Architecture decision\n\nDeep architecture note.",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+    remote = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.93,
+                    "rationale": "Project axis is clear.",
+                },
+                {
+                    "kind": "area",
+                    "title": "Knowledge Management",
+                    "confidence": 0.92,
+                    "rationale": "Area axis is clear.",
+                },
+            ],
+            "new_categories": [],
+            "classification_gate": {
+                "complexity": "complex",
+                "importance": "high",
+                "depth": "deep",
+                "enough_information": True,
+                "ambiguity_level": "low",
+                "requires_policy_judgment": True,
+                "requires_new_domain_judgment": False,
+                "escalate_to_claude": True,
+                "rationale": "Deep architecture decision.",
+            },
+            "rationale": "Confident but important.",
+        }
+    )
+    claude = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.94,
+                    "rationale": "Confirmed project.",
+                },
+                {
+                    "kind": "area",
+                    "title": "Knowledge Management",
+                    "confidence": 0.93,
+                    "rationale": "Confirmed area.",
+                },
+            ],
+            "new_categories": [],
+            "classification_gate": {
+                "complexity": "complex",
+                "importance": "high",
+                "depth": "deep",
+                "enough_information": True,
+                "ambiguity_level": "low",
+                "requires_policy_judgment": True,
+                "requires_new_domain_judgment": False,
+                "escalate_to_claude": True,
+                "rationale": "Escalated for policy quality.",
+            },
+            "rationale": "Escalated classification.",
+        }
+    )
+
+    progress_events: list[tuple[str, int]] = []
+    decision = classify_note(
+        summary,
+        catalog,
+        remote,
+        claude_provider=claude,
+        progress_callback=lambda stage, percent: progress_events.append((stage, percent)),
+    )
+
+    assert decision.status == "linked"
+    assert decision.method == "claude_escalated"
+    assert len(claude.prompts) == 1
+    assert decision.classification_gate is not None
+    assert decision.classification_gate.importance == "high"
+    assert ("노트 로드", 5) in progress_events
+    assert ("local LLM 처리중", 30) in progress_events
+    assert ("escalate 결정", 65) in progress_events
+    assert ("claude 응답 대기중", 75) in progress_events
+    assert ("claude 응답 완료", 90) in progress_events
+    assert progress_events[-1] == ("결과 확정", 95)
+
+
+def test_classify_note_skips_claude_for_shallow_low_importance_note(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
+    _write_note(vault / "20_Areas" / "Knowledge Management.md", {"title": "Knowledge Management"})
+    summary = _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "summary.md",
+        {"type": "ai-chat-summary", "title": "Small command note"},
+        "# Small command note\n\nOne simple command reminder.",
+    )
+    catalog = build_domain_catalog(vault, ["10_Projects"], ["20_Areas"])
+    remote = FakeProvider(
+        {
+            "matches": [
+                {
+                    "kind": "project",
+                    "title": "secondbrain",
+                    "confidence": 0.86,
+                    "rationale": "Simple operational note for the project.",
+                }
+            ],
+            "new_categories": [],
+            "classification_gate": {
+                "complexity": "simple",
+                "importance": "low",
+                "depth": "shallow",
+                "enough_information": True,
+                "ambiguity_level": "low",
+                "requires_policy_judgment": False,
+                "requires_new_domain_judgment": False,
+                "escalate_to_claude": False,
+                "rationale": "Too shallow for expensive escalation.",
+            },
+            "rationale": "Local classification is enough.",
+        }
+    )
+    claude = FakeProvider({"matches": [], "new_categories": [], "rationale": "Should not run."})
+
+    progress_events: list[tuple[str, int]] = []
+    decision = classify_note(
+        summary,
+        catalog,
+        remote,
+        claude_provider=claude,
+        progress_callback=lambda stage, percent: progress_events.append((stage, percent)),
+    )
+
+    assert decision.status == "linked"
+    assert decision.method == "remote_gate_auto"
+    assert len(claude.prompts) == 0
+    assert "Local gate: Too shallow for expensive escalation." in decision.rationale
+    assert "Missing classification axes: area." in decision.rationale
+    assert ("local LLM 처리중", 30) in progress_events
+    assert ("claude 응답 대기중", 75) not in progress_events
+    assert progress_events[-1] == ("결과 확정", 95)
+
+
 def test_classify_note_links_high_confidence_even_when_escalation_misses_axis(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     _write_note(vault / "10_Projects" / "secondbrain.md", {"title": "secondbrain"})
@@ -543,6 +753,56 @@ def test_candidate_summary_notes_skips_raw_and_already_classified(tmp_path: Path
     )
 
     assert [p.name for p in notes] == ["a.md"]
+
+
+def test_candidate_summary_notes_skips_classified_notes_missing_new_analysis_fields(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "vault"
+    _write_note(
+        vault / "30_Resources" / "AI_Chat_Summaries" / "linked.md",
+        {"type": "ai-chat-summary", "classification_status": "linked"},
+    )
+
+    notes = candidate_summary_notes(
+        vault,
+        target_dirs=["30_Resources"],
+        excluded_dirs=[],
+    )
+
+    assert notes == []
+
+
+def test_backfill_linker_metadata_fields_adds_missing_retrieval_properties(
+    tmp_path: Path,
+) -> None:
+    note = _write_note(
+        tmp_path / "summary.md",
+        {
+            "type": "ai-chat-summary",
+            "title": "Remote LLM Setup",
+            "tags": ["ai-chat-summary", "remote-llm"],
+            "project": "secondbrain",
+            "area": "Knowledge Management",
+        },
+        "# Remote LLM Setup\n\n"
+        "## 핵심 요약\nRemote LLM tunnel setup was discussed.\n\n"
+        "## 중요한 인사이트\n- Decision: use local tunnel for remote inference.\n\n"
+        "## 실행할 일\n- [ ] Verify tunnel health.\n\n"
+        "## 장기 지식 후보\n- SSH tunnel endpoints should be stable for local tools.\n",
+    )
+
+    fields = backfill_linker_metadata_fields(note)
+    fm, _ = read_note(note)
+
+    assert "linker_summary" in fields
+    assert fm["linker_summary"] == "Remote LLM tunnel setup was discussed."
+    assert fm["key_claims"] == ["Decision: use local tunnel for remote inference."]
+    assert fm["decisions"] == ["Decision: use local tunnel for remote inference."]
+    assert fm["action_items"] == ["Verify tunnel health."]
+    assert "remote-llm" in fm["concepts"]
+    assert fm["has_decision"] is True
+    assert fm["has_action_items"] is True
 
 
 def test_sync_axis_fields_from_links_updates_stale_area_scalar(tmp_path: Path) -> None:

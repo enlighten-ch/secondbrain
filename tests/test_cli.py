@@ -13,10 +13,11 @@ from click.testing import CliRunner
 from secondbrain_agent.cli import (
     _build_llm_provider,
     _format_classification_result,
+    _format_classification_progress,
     _llm_model_name,
     main,
 )
-from secondbrain_agent.domain_linking import CategoryProposal, DomainMatch, LinkDecision
+from secondbrain_agent.domain_linking import CategoryProposal, DomainMatch, LinkDecision, read_note, write_note
 from secondbrain_agent.domain_linking import legacy_axes
 from secondbrain_agent.llm import OpenAICompatibleProvider
 from secondbrain_agent.llm import LLMProvider
@@ -206,6 +207,25 @@ class TestScanAdditional:
 
 
 class TestClassificationCommands:
+    def test_classification_progress_output_includes_overall_note_and_eta(self):
+        output = _format_classification_progress(
+            Path("summaries/note.md"),
+            "local LLM 처리중",
+            50,
+            note_index=1,
+            total_notes=4,
+            elapsed_seconds=30,
+        )
+
+        assert "[분류진행]" in output
+        assert "전체 [" in output
+        assert "(2/4)" in output
+        assert "남은시간" in output
+        assert "노트 [" in output
+        assert " 50%" in output
+        assert "local LLM 처리중" in output
+        assert "summaries/note.md" in output
+
     def test_classification_result_output_includes_decision_context(self):
         decision = LinkDecision(
             status="candidate",
@@ -271,20 +291,19 @@ class TestLinkerCommands:
 
     def test_link_notes_dry_run_writes_nothing(self, tmp_path: Path):
         cfg, config_path = self._cfg_with_linker(tmp_path)
+        cfg["linker"]["write_obsidian"] = True
+        config_path = _write_config(tmp_path, cfg)
         _write_summary_note_for_linker(cfg, "source.md")
         _write_summary_note_for_linker(cfg, "target.md")
         provider = _FakeLinkerProvider(
             {
                 "links": [
                     {
-                        "target": "[[summaries/target]]",
                         "target_path": "summaries/target.md",
                         "relation": "supports",
                         "confidence": 0.9,
                         "rationale": "Strong support.",
                         "evidence": [],
-                        "write_to_obsidian": True,
-                        "graph_only": False,
                     }
                 ],
                 "rejected_candidates": [],
@@ -301,19 +320,94 @@ class TestLinkerCommands:
                     "--note",
                     "summaries/source.md",
                     "--dry-run",
-                    "--write-obsidian",
                 ],
             )
 
         assert result.exit_code == 0, result.output
         assert "Linker dry-run" in result.output
+        assert "[링크진행]" in result.output
+        assert "남은시간" in result.output
+        assert "remote LLM 응답 대기중" in result.output
+        assert "prompt chars:" in result.output
         assert "would_write_obsidian" in result.output
         graph_dir = Path(cfg["obsidian"]["vault_path"]) / "_Agent" / "Graph"
         assert not (graph_dir / "semantic_edges.jsonl").exists()
         assert not (graph_dir / "knowledge_graph.json").exists()
 
+    def test_link_notes_skips_completed_source_before_provider_build(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+        source = _write_summary_note_for_linker(cfg, "source.md")
+        _write_summary_note_for_linker(cfg, "target.md")
+        fm, body = read_note(source)
+        fm["linking_status"] = "completed"
+        write_note(source, fm, body)
+
+        with patch(
+            "secondbrain_agent.cli._build_llm_provider",
+            side_effect=AssertionError("provider should not be built for skipped notes"),
+        ):
+            result = CliRunner().invoke(
+                main,
+                [
+                    "--config",
+                    str(config_path),
+                    "link-notes",
+                    "--note",
+                    "summaries/source.md",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "[skip linked] summaries/source.md" in result.output
+        assert "Done: 0 note(s) linked; 1 skipped_completed." in result.output
+
+    def test_link_notes_builds_claude_provider_only_when_escalating(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+        cfg["linker"]["escalation"] = {
+            "enabled": True,
+            "on_candidate": True,
+            "on_high_value_no_links": True,
+        }
+        config_path = _write_config(tmp_path, cfg)
+        _write_summary_note_for_linker(cfg, "source.md")
+        _write_summary_note_for_linker(cfg, "target.md")
+        provider = _FakeLinkerProvider(
+            {
+                "links": [
+                    {
+                        "target_path": "summaries/target.md",
+                        "relation": "supports",
+                        "confidence": 0.9,
+                        "rationale": "Strong support.",
+                        "evidence": [],
+                    }
+                ],
+                "rejected_candidates": [],
+            }
+        )
+
+        with patch("secondbrain_agent.cli._build_llm_provider", return_value=provider):
+            result = CliRunner().invoke(
+                main,
+                [
+                    "--config",
+                    str(config_path),
+                    "link-notes",
+                    "--note",
+                    "summaries/source.md",
+                    "--dry-run",
+                ],
+                env={"ANTHROPIC_API_KEY": ""},
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "Claude escalation: no" in result.output
+
     def test_link_notes_writes_graph_candidate_and_obsidian_projection(self, tmp_path: Path):
         cfg, config_path = self._cfg_with_linker(tmp_path)
+        cfg["linker"]["write_obsidian"] = True
+        cfg["linker"]["candidates"] = {"enabled": True}
+        config_path = _write_config(tmp_path, cfg)
         source = _write_summary_note_for_linker(cfg, "source.md")
         _write_summary_note_for_linker(cfg, "target.md")
         _write_summary_note_for_linker(cfg, "medium.md")
@@ -321,24 +415,18 @@ class TestLinkerCommands:
             {
                 "links": [
                     {
-                        "target": "[[summaries/target]]",
                         "target_path": "summaries/target.md",
                         "relation": "supports",
                         "confidence": 0.9,
                         "rationale": "Strong support.",
                         "evidence": [],
-                        "write_to_obsidian": True,
-                        "graph_only": False,
                     },
                     {
-                        "target": "[[summaries/medium]]",
                         "target_path": "summaries/medium.md",
                         "relation": "analogy",
                         "confidence": 0.7,
                         "rationale": "Medium analogy.",
                         "evidence": [],
-                        "write_to_obsidian": False,
-                        "graph_only": False,
                     },
                 ],
                 "rejected_candidates": [],
@@ -354,18 +442,122 @@ class TestLinkerCommands:
                     "link-notes",
                     "--note",
                     "summaries/source.md",
-                    "--write-obsidian",
                 ],
             )
 
         assert result.exit_code == 0, result.output
+        assert "[링크진행]" in result.output
+        assert "Obsidian related_links:" in result.output
+        assert "  - [[summaries/target|target]]" in result.output
+        assert "graph/candidate 저장중" in result.output
+        assert "저장/로그 완료" in result.output
         vault = Path(cfg["obsidian"]["vault_path"])
         assert (vault / "_Agent" / "Graph" / "semantic_edges.jsonl").exists()
         assert (vault / "_Agent" / "Graph" / "knowledge_graph.json").exists()
         assert list((vault / "00_Inbox" / "Link_Candidates").glob("*.md"))
         content = source.read_text(encoding="utf-8")
         assert "semantic_links:" in content
+        assert "related_links:" in content
+        assert "linking_status: completed" in content
         assert "## 관련 노트" in content
+
+    def test_link_notes_terminal_obsidian_links_match_relation_default_policy(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+        cfg["linker"]["write_obsidian"] = True
+        cfg["linker"]["allowed_relations"] = [
+            "supports",
+            "analogy",
+            "weak_semantic_similarity",
+        ]
+        cfg["linker"]["relation_auto_link_default_threshold"] = 0.60
+        cfg["linker"]["relation_auto_link_excluded"] = ["weak_semantic_similarity"]
+        config_path = _write_config(tmp_path, cfg)
+        source = _write_summary_note_for_linker(cfg, "source.md")
+        _write_summary_note_for_linker(cfg, "analogy.md")
+        _write_summary_note_for_linker(cfg, "weak.md")
+        provider = _FakeLinkerProvider(
+            {
+                "links": [
+                    {
+                        "target_path": "summaries/analogy.md",
+                        "relation": "analogy",
+                        "confidence": 0.61,
+                        "rationale": "Useful analogy.",
+                        "evidence": [],
+                    },
+                    {
+                        "target_path": "summaries/weak.md",
+                        "relation": "weak_semantic_similarity",
+                        "confidence": 0.95,
+                        "rationale": "Weak similarity.",
+                        "evidence": [],
+                    },
+                ],
+                "rejected_candidates": [],
+            }
+        )
+
+        with patch("secondbrain_agent.cli._build_llm_provider", return_value=provider):
+            result = CliRunner().invoke(
+                main,
+                [
+                    "--config",
+                    str(config_path),
+                    "link-notes",
+                    "--note",
+                    "summaries/source.md",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "linker.relation_auto_link_default_threshold: 0.6" in result.output
+        assert "linker.relation_auto_link_excluded: weak_semantic_similarity" in result.output
+        assert "Obsidian related_links:\n  - [[summaries/analogy|analogy]]" in result.output
+        obsidian_section = result.output.split("Obsidian related_links:", 1)[1].split("Graph links:", 1)[0]
+        assert "weak" not in obsidian_section
+        content = source.read_text(encoding="utf-8")
+        assert "[[summaries/analogy|analogy]]" in content
+        assert "weak_semantic_similarity" not in content
+
+    def test_link_notes_downgrades_candidates_when_candidate_notes_disabled(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+        cfg["linker"]["candidates"] = {"enabled": False}
+        config_path = _write_config(tmp_path, cfg)
+        _write_summary_note_for_linker(cfg, "source.md")
+        _write_summary_note_for_linker(cfg, "medium.md")
+        provider = _FakeLinkerProvider(
+            {
+                "links": [
+                    {
+                        "target_path": "summaries/medium.md",
+                        "relation": "analogy",
+                        "confidence": 0.7,
+                        "rationale": "Medium analogy.",
+                        "evidence": [],
+                    },
+                ],
+                "rejected_candidates": [],
+            }
+        )
+
+        with patch("secondbrain_agent.cli._build_llm_provider", return_value=provider):
+            result = CliRunner().invoke(
+                main,
+                [
+                    "--config",
+                    str(config_path),
+                    "link-notes",
+                    "--note",
+                    "summaries/source.md",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        vault = Path(cfg["obsidian"]["vault_path"])
+        assert not list((vault / "00_Inbox" / "Link_Candidates").glob("*.md"))
+        events = (vault / "_Agent" / "Graph" / "semantic_edges.jsonl").read_text(encoding="utf-8")
+        assert '"status": "graph_only"' in events
+        assert "0 candidate" in result.output
 
     def test_review_links_writes_dashboard(self, tmp_path: Path):
         cfg, config_path = self._cfg_with_linker(tmp_path)
@@ -376,6 +568,144 @@ class TestLinkerCommands:
         review = Path(cfg["obsidian"]["vault_path"]) / "_Agent" / "Reviews" / "Link Review.md"
         assert review.exists()
         assert "Pending Link Candidates" in review.read_text(encoding="utf-8")
+
+    def test_sync_obsidian_links_projects_existing_graph_edges(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+        cfg["linker"]["write_obsidian"] = True
+        config_path = _write_config(tmp_path, cfg)
+        source = _write_summary_note_for_linker(cfg, "source.md")
+        _write_summary_note_for_linker(cfg, "target.md")
+        vault = Path(cfg["obsidian"]["vault_path"])
+        graph_dir = vault / "_Agent" / "Graph"
+        graph_dir.mkdir(parents=True)
+        (graph_dir / "semantic_edges.jsonl").write_text(
+            json.dumps(
+                {
+                    "source": "summaries/source.md",
+                    "target": "summaries/target.md",
+                    "relation": "supports",
+                    "confidence": 0.92,
+                    "rationale": "Existing graph edge.",
+                    "status": "linked",
+                    "created_at": "2026-06-21T00:00:00+00:00",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "sync-obsidian-links"])
+
+        assert result.exit_code == 0, result.output
+        assert "projected" in result.output
+        assert "Knowledge graph snapshot updated:" in result.output
+        content = source.read_text(encoding="utf-8")
+        assert "related_links:" in content
+        assert "[[summaries/target|target]]" in content
+        graph = json.loads((graph_dir / "knowledge_graph.json").read_text(encoding="utf-8"))
+        assert graph["edges"][0]["strength"] == graph["edges"][0]["confidence"]
+
+    def test_sync_obsidian_links_projects_supports_concept_graph_only_edges(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+        cfg["linker"]["write_obsidian"] = True
+        cfg["linker"]["allowed_relations"] = ["supports", "analogy", "supports_concept"]
+        config_path = _write_config(tmp_path, cfg)
+        source = _write_summary_note_for_linker(cfg, "source.md")
+        _write_summary_note_for_linker(cfg, "concept.md")
+        vault = Path(cfg["obsidian"]["vault_path"])
+        graph_dir = vault / "_Agent" / "Graph"
+        graph_dir.mkdir(parents=True)
+        (graph_dir / "semantic_edges.jsonl").write_text(
+            json.dumps(
+                {
+                    "source": "summaries/source.md",
+                    "target": "summaries/concept.md",
+                    "relation": "supports_concept",
+                    "confidence": 0.61,
+                    "rationale": "Existing graph-only concept edge.",
+                    "status": "graph_only",
+                    "graph_only": True,
+                    "write_to_obsidian": False,
+                    "created_at": "2026-06-21T00:00:00+00:00",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "sync-obsidian-links"])
+
+        assert result.exit_code == 0, result.output
+        assert "1 link(s) projected" in result.output
+        assert "Knowledge graph snapshot updated:" in result.output
+        content = source.read_text(encoding="utf-8")
+        assert "related_links:" in content
+        assert "[[summaries/concept|concept]]" in content
+
+    def test_sync_obsidian_links_respects_write_obsidian_config(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+        cfg["linker"]["write_obsidian"] = False
+        config_path = _write_config(tmp_path, cfg)
+        source = _write_summary_note_for_linker(cfg, "source.md")
+        _write_summary_note_for_linker(cfg, "target.md")
+        vault = Path(cfg["obsidian"]["vault_path"])
+        graph_dir = vault / "_Agent" / "Graph"
+        graph_dir.mkdir(parents=True)
+        (graph_dir / "semantic_edges.jsonl").write_text(
+            json.dumps(
+                {
+                    "source": "summaries/source.md",
+                    "target": "summaries/target.md",
+                    "relation": "supports",
+                    "confidence": 0.92,
+                    "rationale": "Existing graph edge.",
+                    "status": "linked",
+                    "created_at": "2026-06-21T00:00:00+00:00",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "sync-obsidian-links"])
+
+        assert result.exit_code == 0, result.output
+        assert "linker.write_obsidian=false" in result.output
+        assert "related_links:" not in source.read_text(encoding="utf-8")
+
+    def test_refresh_knowledge_graph_does_not_modify_obsidian_notes(self, tmp_path: Path):
+        cfg, config_path = self._cfg_with_linker(tmp_path)
+        source = _write_summary_note_for_linker(cfg, "source.md")
+        _write_summary_note_for_linker(cfg, "target.md")
+        before = source.read_text(encoding="utf-8")
+        vault = Path(cfg["obsidian"]["vault_path"])
+        graph_dir = vault / "_Agent" / "Graph"
+        graph_dir.mkdir(parents=True)
+        (graph_dir / "semantic_edges.jsonl").write_text(
+            json.dumps(
+                {
+                    "source": "summaries/source.md",
+                    "target": "summaries/target.md",
+                    "relation": "supports",
+                    "confidence": 0.92,
+                    "rationale": "Existing graph edge.",
+                    "status": "linked",
+                    "created_at": "2026-06-21T00:00:00+00:00",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        result = CliRunner().invoke(main, ["--config", str(config_path), "refresh-knowledge-graph"])
+
+        assert result.exit_code == 0, result.output
+        assert "Knowledge graph snapshot updated:" in result.output
+        assert "Obsidian notes were not modified." in result.output
+        assert source.read_text(encoding="utf-8") == before
+        graph = json.loads((graph_dir / "knowledge_graph.json").read_text(encoding="utf-8"))
+        assert graph["edges"][0]["source"] == "summaries/source.md"
+        assert graph["edges"][0]["strength"] == graph["edges"][0]["confidence"]
 
     def test_classify_notes_dry_run_does_not_require_api_keys(self, tmp_path):
         cfg = _make_config(tmp_path)
@@ -511,6 +841,95 @@ class TestLinkerCommands:
         content = note.read_text(encoding="utf-8")
         assert "project: secondbrain" in content
         assert "area: Knowledge Management" in content
+
+    def test_classify_notes_backfills_missing_linker_metadata(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg["classification"] = {
+            "target_dirs": ["summaries"],
+            "axes": [
+                {
+                    "key": "project",
+                    "label": "Projects",
+                    "dirs": ["projects"],
+                    "target_dir": "projects",
+                    "link_field": "project_links",
+                    "candidate_field": "candidate_project",
+                    "corrected_field": "corrected_project",
+                },
+            ],
+            "excluded_dirs": [],
+            "thresholds": {
+                "remote_auto_link": 0.82,
+                "remote_escalate_min": 0.45,
+                "claude_auto_link": 0.86,
+                "claude_candidate": 0.75,
+            },
+            "escalation": {
+                "enabled": False,
+                "model": "claude-3-5-sonnet-latest",
+                "timeout_seconds": 300,
+                "max_output_tokens": 2048,
+                "max_feedback_examples": 20,
+            },
+            "category_candidates_dir": "candidates",
+            "classification_dir": "_Agent/Classification",
+            "reviews_dir": "reviews",
+        }
+        vault = Path(cfg["obsidian"]["vault_path"])
+        (vault / "summaries").mkdir()
+        (vault / "projects").mkdir()
+        (vault / "projects" / "secondbrain.md").write_text(
+            "---\ntitle: secondbrain\n---\n# secondbrain\n",
+            encoding="utf-8",
+        )
+        note = vault / "summaries" / "note.md"
+        note.write_text(
+            "---\ntype: ai-chat-summary\ntitle: Note\n---\n"
+            "# Note\n\n"
+            "## 핵심 요약\nShort summary.\n\n"
+            "## 중요한 인사이트\n- Useful claim.\n",
+            encoding="utf-8",
+        )
+        config_path = _write_config(tmp_path, cfg)
+        provider = _FakeLinkerProvider(
+            {
+                "matches": [
+                    {
+                        "kind": "project",
+                        "title": "secondbrain",
+                        "confidence": 0.9,
+                        "rationale": "Project match.",
+                    }
+                ],
+                "new_categories": [],
+                "classification_gate": {
+                    "complexity": "simple",
+                    "importance": "low",
+                    "depth": "shallow",
+                    "enough_information": True,
+                    "ambiguity_level": "low",
+                    "requires_policy_judgment": False,
+                    "requires_new_domain_judgment": False,
+                    "escalate_to_claude": False,
+                    "rationale": "Simple enough.",
+                },
+                "rationale": "Local classification.",
+            }
+        )
+
+        with patch("secondbrain_agent.cli._build_llm_provider", return_value=provider):
+            result = CliRunner().invoke(main, ["--config", str(config_path), "classify-notes"])
+
+        assert result.exit_code == 0, result.output
+        assert "[backfill]" in result.output
+        assert "[분류진행]" in result.output
+        assert "남은시간" in result.output
+        assert "local LLM 처리중" in result.output
+        assert "저장/로그 완료" in result.output
+        content = note.read_text(encoding="utf-8")
+        assert "linker_summary: Short summary." in content
+        assert "classification_depth: shallow" in content
+        assert "classification_status: linked" in content
 
     def test_review_categories_command_writes_dashboard(self, tmp_path):
         cfg = _make_config(tmp_path)
@@ -823,6 +1242,10 @@ class TestProcess:
             )
 
         assert result.exit_code == 0, result.output
+        assert "[요약진행]" in result.output
+        assert "summary LLM 처리중" in result.output
+        assert "action item 추출중" in result.output
+        assert "저장/로그 완료" in result.output
         summaries_dir = Path(cfg["obsidian"]["vault_path"]) / "summaries"
         assert len(list(summaries_dir.glob("*.md"))) > 0
 

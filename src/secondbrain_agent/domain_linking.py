@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import yaml
 
@@ -53,6 +53,9 @@ _LINKER_MODES = {
     "manual_review",
 }
 _SEMANTIC_DENSITIES = {"low", "medium", "high", "hub"}
+_COMPLEXITY_VALUES = {"simple", "moderate", "complex"}
+_DEPTH_VALUES = {"shallow", "moderate", "deep"}
+_AMBIGUITY_VALUES = {"low", "medium", "high"}
 _RELATION_PRIORS = {
     "supports",
     "extends",
@@ -69,6 +72,8 @@ _RELATION_PRIORS = {
     "source_for",
     "duplicates",
 }
+_H2_RE = re.compile(r"^##\s+(.+)", re.MULTILINE)
+ClassificationProgressCallback = Callable[[str, int], None]
 
 
 @dataclass(frozen=True)
@@ -177,6 +182,33 @@ class LinkDecision:
     new_categories: list[CategoryProposal] = field(default_factory=list)
     rationale: str = ""
     linker_strategy: "LinkerStrategy | None" = None
+    classification_gate: "ClassificationGate | None" = None
+
+
+@dataclass(frozen=True)
+class ClassificationGate:
+    complexity: str = "moderate"
+    importance: str = "medium"
+    depth: str = "moderate"
+    enough_information: bool = True
+    ambiguity_level: str = "medium"
+    requires_policy_judgment: bool = False
+    requires_new_domain_judgment: bool = False
+    escalate_to_claude: bool | None = None
+    rationale: str = ""
+
+    def to_frontmatter(self) -> dict[str, Any]:
+        return {
+            "classification_complexity": self.complexity,
+            "classification_importance": self.importance,
+            "classification_depth": self.depth,
+            "classification_enough_information": self.enough_information,
+            "classification_ambiguity": self.ambiguity_level,
+            "classification_requires_policy_judgment": self.requires_policy_judgment,
+            "classification_requires_new_domain_judgment": self.requires_new_domain_judgment,
+            "classification_escalate_to_claude": self.escalate_to_claude,
+            "classification_gate_rationale": self.rationale,
+        }
 
 
 @dataclass(frozen=True)
@@ -450,15 +482,27 @@ def classify_note(
     claude_auto_link: float = 0.86,
     claude_candidate: float = 0.75,
     feedback_context: str = "",
+    progress_callback: ClassificationProgressCallback | None = None,
 ) -> LinkDecision:
+    def progress(stage: str, percent: int) -> None:
+        if progress_callback is not None:
+            progress_callback(stage, percent)
+
+    def finish(decision: LinkDecision) -> LinkDecision:
+        progress("결과 확정", 95)
+        return decision
+
+    progress("노트 로드", 5)
     resolved_axes = list(axes) if axes is not None else _axes_from_catalog(catalog)
     fm, body = read_note(note_path)
+    progress("분석 중", 15)
     note_payload = {
         "title": fm.get("title") or note_path.stem,
         "path": note_path.name,
         "frontmatter": fm,
         "body": body[:5000],
     }
+    progress("local LLM 처리중", 30)
     primary = _ask_classifier(
         primary_provider,
         note_payload=note_payload,
@@ -467,6 +511,7 @@ def classify_note(
         mode="primary",
         feedback_context=feedback_context,
     )
+    progress("local LLM 완료", 55)
     top_primary = _top_existing_match(primary, catalog)
     primary_confident = _validated_matches(
         primary.matches,
@@ -476,8 +521,21 @@ def classify_note(
     primary_auto_new = [
         p for p in primary.new_categories if p.confidence >= remote_auto_link
     ]
-    if (primary_confident or primary_auto_new) and claude_provider is None:
-        return LinkDecision(
+    primary_complete_existing = _all_axes_have_confident_existing_matches(
+        primary,
+        catalog,
+        resolved_axes,
+        remote_auto_link,
+    )
+    if (
+        primary_complete_existing
+        and not primary.new_categories
+        and (
+            claude_provider is None
+            or _gate_says_local_is_enough(primary.classification_gate)
+        )
+    ) or ((primary_confident or primary_auto_new) and claude_provider is None):
+        return finish(LinkDecision(
             status="linked",
             method="remote_auto_new_category" if primary_auto_new else "remote_auto",
             confidence=max(
@@ -493,17 +551,45 @@ def classify_note(
                 resolved_axes,
             ),
             linker_strategy=primary.linker_strategy,
-        )
+            classification_gate=primary.classification_gate,
+        ))
 
-    should_escalate = (
+    if (
         claude_provider is not None
-        and (
-            top_primary is None
-            or top_primary.confidence >= remote_escalate_min
-            or bool(primary_confident)
-        )
+        and _gate_says_local_is_enough(primary.classification_gate)
+        and primary_confident
+        and not primary_auto_new
+    ):
+        return finish(LinkDecision(
+            status="linked",
+            method="remote_gate_auto_new_category" if primary_auto_new else "remote_gate_auto",
+            confidence=max(
+                [m.confidence for m in primary_confident]
+                + [p.confidence for p in primary_auto_new]
+            ),
+            matches=primary_confident,
+            new_categories=primary_auto_new,
+            rationale=_with_missing_axis_note(
+                _with_gate_note(primary.rationale, primary.classification_gate),
+                primary_confident,
+                primary_auto_new,
+                resolved_axes,
+            ),
+            linker_strategy=primary.linker_strategy,
+            classification_gate=primary.classification_gate,
+        ))
+
+    progress("escalate 결정", 65)
+    should_escalate = _should_escalate_to_claude(
+        primary,
+        catalog,
+        resolved_axes,
+        claude_provider=claude_provider,
+        remote_escalate_min=remote_escalate_min,
+        remote_auto_link=remote_auto_link,
     )
     if should_escalate:
+        progress("claude 응답 대기중", 75)
         escalated = _ask_classifier(
             claude_provider,
             note_payload=note_payload,
@@ -512,6 +598,7 @@ def classify_note(
             mode="claude_escalation",
             feedback_context=feedback_context,
         )
+        progress("claude 응답 완료", 90)
         top_claude = _top_existing_match(escalated, catalog)
         claude_confident = _validated_matches(
             escalated.matches,
@@ -522,7 +609,7 @@ def classify_note(
             p for p in escalated.new_categories if p.confidence >= claude_auto_link
         ]
         if claude_confident or claude_auto_new:
-            return LinkDecision(
+            return finish(LinkDecision(
                 status="linked",
                 method="claude_auto_new_category" if claude_auto_new else "claude_escalated",
                 confidence=max(
@@ -538,9 +625,10 @@ def classify_note(
                     resolved_axes,
                 ),
                 linker_strategy=escalated.linker_strategy or primary.linker_strategy,
-            )
+                classification_gate=escalated.classification_gate or primary.classification_gate,
+            ))
         if primary_confident or primary_auto_new:
-            return LinkDecision(
+            return finish(LinkDecision(
                 status="linked",
                 method="remote_auto_after_incomplete_escalation",
                 confidence=max(
@@ -557,14 +645,15 @@ def classify_note(
                     resolved_axes,
                 ),
                 linker_strategy=escalated.linker_strategy or primary.linker_strategy,
-            )
+                classification_gate=escalated.classification_gate or primary.classification_gate,
+            ))
         strong_new = [
             p
             for p in escalated.new_categories
             if claude_candidate <= p.confidence < claude_auto_link
         ]
         if strong_new:
-            return LinkDecision(
+            return finish(LinkDecision(
                 status="candidate",
                 method="claude_category_proposal",
                 confidence=max(p.confidence for p in strong_new),
@@ -572,8 +661,9 @@ def classify_note(
                 new_categories=strong_new,
                 rationale=escalated.rationale,
                 linker_strategy=escalated.linker_strategy or primary.linker_strategy,
-            )
-        return LinkDecision(
+                classification_gate=escalated.classification_gate or primary.classification_gate,
+            ))
+        return finish(LinkDecision(
             status="needs_review",
             method="claude_escalated",
             confidence=top_claude.confidence if top_claude else 0.0,
@@ -581,9 +671,10 @@ def classify_note(
             new_categories=escalated.new_categories,
             rationale=escalated.rationale or "Claude escalation did not produce a confident decision.",
             linker_strategy=escalated.linker_strategy or primary.linker_strategy,
-        )
+            classification_gate=escalated.classification_gate or primary.classification_gate,
+        ))
 
-    return LinkDecision(
+    return finish(LinkDecision(
         status="needs_review",
         method="remote",
         confidence=top_primary.confidence if top_primary else 0.0,
@@ -591,7 +682,8 @@ def classify_note(
         new_categories=primary.new_categories,
         rationale=primary.rationale or "Remote classifier confidence was too low.",
         linker_strategy=primary.linker_strategy,
-    )
+        classification_gate=primary.classification_gate,
+    ))
 
 
 def _ask_classifier(
@@ -655,11 +747,17 @@ Rules:
 - Return JSON only. Do not include markdown fences unless unavoidable.
 - Confidence must be between 0.0 and 1.0.
 - In addition to axis classification, produce "linker_strategy".
+- Also produce "classification_gate" to decide whether Claude escalation is
+  worth the extra analysis cost.
 - Do NOT create note-to-note links here.
 - Do NOT infer links to specific vault notes.
 - Do NOT generate YAML frontmatter.
 - Only decide the current note's linking strategy and relation priors.
 - "linker_strategy" must be present even when classification confidence is low.
+- "classification_gate" must judge not only confidence, but also note
+  importance, depth, ambiguity, and whether policy/category governance is
+  needed. For shallow/simple/low-importance notes, set escalate_to_claude=false
+  unless a new domain or policy decision is genuinely required.
 - If uncertain, choose conservative enum values and explain uncertainty in
   salience_reasons or distinguishing_features.
 
@@ -705,6 +803,17 @@ Return exactly this JSON shape:
     "max_candidate_links": 10,
     "distinguishing_features": ["..."],
     "concept_abstraction_candidates": ["..."]
+  }},
+  "classification_gate": {{
+    "complexity": "simple",
+    "importance": "low",
+    "depth": "shallow",
+    "enough_information": true,
+    "ambiguity_level": "low",
+    "requires_policy_judgment": false,
+    "requires_new_domain_judgment": false,
+    "escalate_to_claude": false,
+    "rationale": "Simple operational note; local classification is sufficient."
   }},
   "rationale": "short explanation"
 }}
@@ -771,6 +880,33 @@ def parse_link_decision(raw: str, method: str = "unknown") -> LinkDecision:
         new_categories=proposals,
         rationale=str(data.get("rationale", "")),
         linker_strategy=_parse_linker_strategy(data.get("linker_strategy")),
+        classification_gate=_parse_classification_gate(data.get("classification_gate")),
+    )
+
+
+def _parse_classification_gate(value: Any) -> ClassificationGate | None:
+    if not isinstance(value, dict):
+        return None
+    return ClassificationGate(
+        complexity=_enum_value(value.get("complexity"), _COMPLEXITY_VALUES, "moderate"),
+        importance=_enum_value(value.get("importance"), _SALIENCE_VALUES, "medium"),
+        depth=_enum_value(value.get("depth"), _DEPTH_VALUES, "moderate"),
+        enough_information=_bool_value(value.get("enough_information"), True),
+        ambiguity_level=_enum_value(
+            value.get("ambiguity_level"),
+            _AMBIGUITY_VALUES,
+            "medium",
+        ),
+        requires_policy_judgment=_bool_value(
+            value.get("requires_policy_judgment"),
+            False,
+        ),
+        requires_new_domain_judgment=_bool_value(
+            value.get("requires_new_domain_judgment"),
+            False,
+        ),
+        escalate_to_claude=_optional_bool(value.get("escalate_to_claude")),
+        rationale=str(value.get("rationale") or "").strip(),
     )
 
 
@@ -877,6 +1013,20 @@ def _bool_value(value: Any, default: bool) -> bool:
     return default
 
 
+def _optional_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "yes", "1", "on", "y"}:
+            return True
+        if lowered in {"false", "no", "0", "off", "n"}:
+            return False
+    return None
+
+
 def _int_value(value: Any, default: int) -> int:
     try:
         return max(0, int(value))
@@ -937,6 +1087,89 @@ def _has_all_available_axes(
         return False
     matched = {match.kind for match in matches}
     return available.issubset(matched)
+
+
+def _all_axes_have_confident_existing_matches(
+    decision: LinkDecision,
+    catalog: DomainCatalog,
+    axes: Iterable[ClassificationAxis],
+    min_confidence: float,
+) -> bool:
+    axis_keys = {axis.key for axis in axes}
+    if not axis_keys:
+        return False
+    matched = {
+        match.kind
+        for match in _validated_matches(
+            decision.matches,
+            catalog,
+            min_confidence=min_confidence,
+        )
+    }
+    return axis_keys.issubset(matched)
+
+
+def _gate_says_local_is_enough(gate: ClassificationGate | None) -> bool:
+    if gate is None:
+        return False
+    if gate.escalate_to_claude is True:
+        return False
+    if not gate.enough_information:
+        return True
+    if gate.requires_policy_judgment or gate.requires_new_domain_judgment:
+        return False
+    if gate.importance in {"high", "critical"}:
+        return False
+    if gate.ambiguity_level != "low":
+        return False
+    if gate.escalate_to_claude is False:
+        return True
+    return (
+        gate.complexity == "simple"
+        and gate.depth == "shallow"
+        and gate.importance in {"low", "medium"}
+    )
+
+
+def _should_escalate_to_claude(
+    decision: LinkDecision,
+    catalog: DomainCatalog,
+    axes: Iterable[ClassificationAxis],
+    *,
+    claude_provider: LLMProvider | None,
+    remote_escalate_min: float,
+    remote_auto_link: float,
+) -> bool:
+    if claude_provider is None:
+        return False
+    if decision.new_categories:
+        return True
+    gate = decision.classification_gate
+    if _all_axes_have_confident_existing_matches(
+        decision,
+        catalog,
+        axes,
+        remote_auto_link,
+    ):
+        return not _gate_says_local_is_enough(gate)
+    if _gate_says_local_is_enough(gate):
+        return False
+    if gate and gate.escalate_to_claude is True:
+        return True
+    top_match = _top_existing_match(decision, catalog)
+    if top_match is None:
+        return True
+    return (
+        top_match.confidence >= remote_escalate_min
+        or bool(_validated_matches(decision.matches, catalog, min_confidence=remote_auto_link))
+    )
+
+
+def _with_gate_note(rationale: str, gate: ClassificationGate | None) -> str:
+    if gate is None or not gate.rationale:
+        return rationale
+    note = f"Local gate: {gate.rationale}"
+    return f"{rationale} {note}".strip() if rationale else note
 
 
 def _missing_axis_keys(
@@ -1042,6 +1275,7 @@ def apply_link_decision(
             **axis_frontmatter,
             **scalar_axis_frontmatter,
             **_linker_strategy_frontmatter(decision.linker_strategy),
+            **_classification_gate_frontmatter(decision.classification_gate),
             "classification_status": decision.status,
             "classification_method": decision.method,
             "classification_confidence": round(decision.confidence, 3),
@@ -1061,7 +1295,11 @@ def apply_link_decision(
 
 
 def _linker_strategy_frontmatter(strategy: LinkerStrategy | None) -> dict[str, Any]:
-    return strategy.to_frontmatter() if strategy is not None else {}
+    return (strategy or LinkerStrategy()).to_frontmatter()
+
+
+def _classification_gate_frontmatter(gate: ClassificationGate | None) -> dict[str, Any]:
+    return (gate or ClassificationGate()).to_frontmatter()
 
 
 def _scalar_axis_frontmatter(
@@ -1103,6 +1341,133 @@ def sync_axis_fields_from_links(
         fm.update(updates)
         write_note(note_path, fm, body)
     return updates
+
+
+def backfill_linker_metadata_fields(note_path: Path, *, dry_run: bool = False) -> list[str]:
+    """Fill deterministic linker metadata fields needed by linker retrieval."""
+    fm, body = read_note(note_path)
+    sections = _sections(body)
+    updates: dict[str, Any] = {}
+
+    title = str(fm.get("title") or _extract_heading(body) or note_path.stem).strip()
+    summary = str(fm.get("linker_summary") or "").strip()
+    if not summary:
+        summary = _first_section(sections, "핵심 요약") or _first_body_paragraph(body)
+        if summary:
+            updates["linker_summary"] = _compact_text(summary, 500)
+
+    for field, section in (
+        ("key_claims", "중요한 인사이트"),
+        ("long_term_knowledge_candidates", "장기 지식 후보"),
+    ):
+        if field not in fm:
+            updates[field] = _section_items(sections, section)
+
+    if "decisions" not in fm:
+        decision_items = [
+            item
+            for item in [
+                *_section_items(sections, "중요한 인사이트"),
+                *_section_items(sections, "Permanent Note 후보"),
+            ]
+            if _looks_like_decision(item)
+        ]
+        updates["decisions"] = decision_items
+
+    if "action_items" not in fm:
+        updates["action_items"] = _section_items(sections, "실행할 일")
+
+    if "concepts" not in fm:
+        concepts = _slug_list(
+            [
+                *_string_list(fm.get("tags")),
+                *_string_list(fm.get("project")),
+                *_string_list(fm.get("area")),
+                title,
+            ]
+        )
+        updates["concepts"] = concepts[:10]
+
+    if "system_components" not in fm:
+        updates["system_components"] = []
+
+    if "temporal_context" not in fm:
+        updates["temporal_context"] = {
+            "stage": "unknown",
+            "follows_up": [],
+            "decision_timing": "unknown",
+        }
+
+    action_items = updates.get("action_items", fm.get("action_items") or [])
+    decisions = updates.get("decisions", fm.get("decisions") or [])
+    if "has_action_items" not in fm:
+        updates["has_action_items"] = bool(action_items)
+    if "actionable" not in fm:
+        updates["actionable"] = bool(action_items)
+    if "has_decision" not in fm:
+        updates["has_decision"] = bool(decisions)
+    if "decision_count" not in fm:
+        updates["decision_count"] = len(decisions) if isinstance(decisions, list) else 0
+
+    if updates and not dry_run:
+        fm.update(updates)
+        write_note(note_path, fm, body)
+    return sorted(updates)
+
+
+def _sections(body: str) -> dict[str, str]:
+    matches = list(_H2_RE.finditer(body))
+    sections: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        sections[match.group(1).strip()] = body[start:end].strip()
+    return sections
+
+
+def _first_section(sections: dict[str, str], title: str) -> str:
+    return sections.get(title, "").strip()
+
+
+def _section_items(sections: dict[str, str], title: str) -> list[str]:
+    text = sections.get(title, "")
+    result = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("- [ ]"):
+            item = stripped[5:].strip()
+        elif stripped.startswith("- "):
+            item = stripped[2:].strip()
+        else:
+            continue
+        if item and item != "없음":
+            result.append(item)
+    compact = _compact_text(text, 500)
+    if not result and compact and compact != "없음":
+        result.append(compact)
+    return result
+
+
+def _compact_text(text: str, max_len: int) -> str:
+    compact = re.sub(r"\s+", " ", text).strip()
+    return compact[:max_len].rstrip()
+
+
+def _looks_like_decision(text: str) -> bool:
+    lowered = text.lower()
+    markers = (
+        "decide",
+        "decision",
+        "chosen",
+        "confirmed",
+        "adopt",
+        "policy",
+        "결정",
+        "확정",
+        "채택",
+        "방향",
+    )
+    return any(marker in lowered for marker in markers)
 
 
 def _decision_titles_by_axis(
