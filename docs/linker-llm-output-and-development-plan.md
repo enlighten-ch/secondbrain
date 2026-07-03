@@ -1204,7 +1204,319 @@ Candidates:
 
 `--json-report`는 외부 graph renderer가 바로 사용할 수 있는 run-level report를 출력한다.
 
-## 8. Implementation Order
+### 7.7 Visualizer Current Settings
+
+Visualizer는 graph를 보는 도구이므로 사용자가 현재 조정한 시각화 설정을 저장하고 복원할 수 있어야 한다.
+이 기능은 evaluator와 직접 연결되지는 않지만, graph 품질을 비교하거나 evaluation replay를 볼 때 같은 조건으로 반복 관찰하기 위해 필요하다.
+
+저장 대상:
+
+```yaml
+filters:
+  project:
+  area:
+  relation:
+  min_strength:
+  include_graph_only:
+  include_weak_similarity:
+  show_isolated:
+
+rendering:
+  node_size_scale:
+  link_width_scale:
+  link_opacity_scale:
+  charge_strength:
+  base_link_distance:
+
+motion:
+  auto_rotate:
+  rotation_axis:
+  rotation_rate:
+  multi_neighbor_links:
+  neural_activation:
+  activation_rate:
+
+evaluation_layer:
+  show_evaluation_overlay:
+  quality_threshold:
+  show_rejected_edges:
+  replay_speed:
+```
+
+우선 구현은 browser `localStorage`를 사용한다.
+
+기능:
+
+- 현재 visualizer 설정 저장
+- 저장된 설정 불러오기
+- 기본값으로 초기화
+- JSON export/import
+- 현재 설정값을 compact summary로 표시
+
+권장 UI:
+
+```text
+Settings
+- Save current
+- Load saved
+- Reset defaults
+- Export JSON
+- Import JSON
+```
+
+주의:
+
+- 현재 설정은 note나 vault markdown에 쓰지 않는다.
+- visualizer 설정은 graph data와 분리한다.
+- 향후 smart glasses / gesture exploration 환경에서는 같은 설정 schema를 session profile로 재사용한다.
+
+## 8. Link Evaluation Plan
+
+Linker가 만든 link의 `confidence`는 생성 시점의 자기 확신이다. 별도 evaluator는 그 link가 실제로 합리적이고 의미적으로 깊은 연결인지 평가한다.
+평가 결과는 note frontmatter/body에 추가하지 않고 graph layer에만 저장한다.
+
+저장 위치:
+
+```text
+_Agent/Graph/link_evaluations.jsonl
+_Agent/Graph/evaluation_events.jsonl
+_Agent/Graph/knowledge_graph.json
+```
+
+`link_evaluations.jsonl`은 최종 평가 결과를 저장한다.
+
+`evaluation_events.jsonl`은 evaluator의 탐색 과정을 replay하거나 audit하기 위한 event log다.
+실시간 visualizer는 이 파일을 읽지 않고, evaluator가 실행 중에 여는 TCP/IP event bus를 구독한다.
+
+`knowledge_graph.json`은 visualizer용 snapshot이다. edge에 evaluation metadata를 병합할 수 있지만, canonical evaluation log는 `link_evaluations.jsonl`로 둔다.
+
+### 8.1 Evaluation Scores
+
+Evaluator는 link 하나마다 다음 항목을 평가한다.
+
+```yaml
+semantic_relatedness: 0.0
+reasonableness: 0.0
+knowledge_utility: 0.0
+relation_precision: 0.0
+evidence_grounding: 0.0
+overall_quality: 0.0
+verdict: keep | review | hide | reject
+rationale: ""
+```
+
+의미:
+
+- `semantic_relatedness`: 두 note가 같은 단어가 아니라 같은 개념, 문제, 맥락을 공유하는 정도
+- `reasonableness`: 사람이 봤을 때 이 link가 납득되는 정도
+- `knowledge_utility`: recall, 탐색, 추론에 도움이 되는 정도
+- `relation_precision`: `supports`, `depends_on`, `implements`, `contrasts` 같은 relation type이 정확한 정도
+- `evidence_grounding`: 두 note의 실제 내용에 근거가 있는 정도
+- `overall_quality`: 위 항목을 종합한 최종 품질 점수
+
+기본 판정:
+
+```text
+overall_quality >= 0.80
+→ strong semantic link
+
+0.65 <= overall_quality < 0.80
+→ acceptable link
+
+0.45 <= overall_quality < 0.65
+→ weak / review
+
+overall_quality < 0.45
+→ hide or reject
+```
+
+### 8.2 Deterministic Pre-Evaluation
+
+Evaluator는 기본적으로 LLM을 사용한다. 다만 LLM을 호출하기 전에 빠른 rule-based precheck를 항상 수행한다.
+이 precheck는 LLM 입력에 포함되고, `--no-llm` 또는 `evaluator.use_llm: false`일 때는 deterministic-only audit 결과로 사용된다.
+
+입력:
+
+- source/target path
+- relation
+- confidence/strength
+- source/target project, area, tags
+- source/target concepts
+- source/target linker_summary
+- source/target key_claims / decisions / permanent candidates
+
+검사 항목:
+
+- path가 raw/sensitive note인지
+- source와 target이 같은 note인지
+- relation이 allowed relation인지
+- confidence가 너무 낮은지
+- source/target concepts overlap이 있는지
+- project/area만 같고 semantic evidence가 없는 link인지
+- 특정 hub node로 link가 과도하게 몰리는지
+- 동일 source-target-relation 중복이 있는지
+
+결과:
+
+```yaml
+precheck_status: pass | suspicious | skip
+precheck_reasons:
+  - "low concept overlap"
+  - "relation allowed"
+  - "high confidence but weak metadata evidence"
+```
+
+기본 정책에서는 `pass` edge도 LLM 평가 대상으로 보낸다. `evaluator.only_suspicious: true`이면 suspicious edge만 평가한다.
+
+### 8.3 LLM Evaluation
+
+LLM 평가는 link 생성과 다르게 동작한다. Linker는 link를 만들고, evaluator LLM은 이미 생성된 link를 감사한다.
+
+LLM 입력은 compact해야 한다.
+
+```json
+{
+  "edge": {
+    "source": "source path",
+    "target": "target path",
+    "relation": "supports",
+    "confidence": 0.86,
+    "rationale": "linker rationale"
+  },
+  "source_note": {
+    "title": "...",
+    "type": "...",
+    "project": "...",
+    "area": "...",
+    "linker_summary": "...",
+    "concepts": ["..."],
+    "key_claims": ["..."],
+    "decisions": ["..."],
+    "permanent_candidates": ["..."]
+  },
+  "target_note": {
+    "title": "...",
+    "type": "...",
+    "project": "...",
+    "area": "...",
+    "linker_summary": "...",
+    "concepts": ["..."],
+    "key_claims": ["..."],
+    "decisions": ["..."],
+    "permanent_candidates": ["..."]
+  },
+  "graph_context": {
+    "source_degree": 8,
+    "target_degree": 12,
+    "shared_neighbors": 2,
+    "nearby_relations": ["depends_on", "supports"]
+  },
+  "precheck": {
+    "status": "suspicious",
+    "reasons": ["high confidence but low concept overlap"]
+  }
+}
+```
+
+LLM은 다음 JSON만 반환한다.
+
+```json
+{
+  "semantic_relatedness": 0.82,
+  "reasonableness": 0.78,
+  "knowledge_utility": 0.74,
+  "relation_precision": 0.69,
+  "evidence_grounding": 0.76,
+  "overall_quality": 0.76,
+  "verdict": "keep",
+  "issues": ["relation could be more precise"],
+  "suggested_relation": "extends",
+  "suggested_action": "keep_with_relation_review",
+  "rationale": "The notes share a direct architectural concept, but the supports relation is slightly broad."
+}
+```
+
+중요 규칙:
+
+- LLM은 note를 수정하지 않는다.
+- LLM은 link를 직접 삭제하지 않는다.
+- LLM은 평가 점수와 제안만 반환한다.
+- `write_to_obsidian` 같은 projection 여부는 LLM이 판단하지 않는다.
+- 최종 graph 반영 여부는 agent policy가 결정한다.
+
+### 8.4 Remote LLM and Claude Roles
+
+Remote/local LLM:
+
+- 기본 edge 평가 담당
+- compact source/target payload 기반으로 semantic quality 점수 산출
+- low-cost repeated audit에 사용
+- 충분히 명확한 weak/strong link는 remote 평가만으로 처리
+
+Claude:
+
+- evaluator policy의 고난도 판단 담당
+- remote 평가 결과가 linker confidence와 크게 충돌할 때 사용
+- high-value node의 critical edge 평가
+- relation taxonomy 개선 제안
+- 사용자 feedback history를 반영한 calibration 개선
+
+Claude escalation 조건:
+
+```text
+link_confidence >= 0.82 and overall_quality < 0.55
+→ high-confidence but suspicious edge
+
+link_confidence < 0.65 and deterministic evidence is strong
+→ possible underrated edge
+
+source or target salience in [high, critical] and verdict in [review, reject]
+→ high-value knowledge review
+
+relation_precision < 0.55 and semantic_relatedness >= 0.75
+→ relation type may be wrong, not the link itself
+```
+
+Claude 출력도 remote evaluator와 같은 schema를 사용한다. Agent는 `generated_by: evaluator_claude`만 추가한다.
+
+### 8.5 Evaluation Events for Visualization
+
+Evaluator의 평가 과정은 visualizer에서 볼 수 있도록 두 경로로 전달한다.
+
+1. Live topic: evaluator process가 local TCP/IP event bus를 열고 Server-Sent Events로 publish한다.
+2. Replay log: 같은 event를 `_Agent/Graph/evaluation_events.jsonl`에 append한다.
+
+Event bus는 ROS의 topic/service 구조를 단순 모사한다.
+
+```text
+topic/service base: http://127.0.0.1:8765
+topic:   GET /events   # live SSE stream
+service: GET /state    # latest event snapshot
+service: GET /health   # liveness check
+```
+
+예:
+
+```json
+{"event": "select_source", "source": "A.md", "progress": 0.05}
+{"event": "scan_candidate", "source": "A.md", "target": "B.md", "progress": 0.20}
+{"event": "evaluate_relation", "source": "A.md", "target": "B.md", "relation": "supports", "progress": 0.45}
+{"event": "score_edge", "source": "A.md", "target": "B.md", "overall_quality": 0.76, "progress": 0.80}
+{"event": "finalize_edge", "source": "A.md", "target": "B.md", "verdict": "keep", "progress": 1.0}
+```
+
+Visualizer 동작:
+
+- 현재 evaluator가 보는 source node를 밝게 표시
+- 평가 중인 target node를 pulse로 표시
+- 평가 중인 link를 scan beam처럼 강조
+- 평가 완료된 link는 `overall_quality`에 따라 색/투명도 변경
+- live mode에서는 event bus를 구독해 즉시 반영
+- replay mode에서는 `evaluation_events.jsonl`을 나중에 재생
+
+이 기능은 evaluator가 digital brain을 훑고 평가하는 과정을 보여주는 layer다. Graph 자체를 수정하는 기능이 아니다.
+
+## 9. Implementation Order
 
 ```text
 S001. Add SemanticLink and LinkCandidate data models
@@ -1224,9 +1536,17 @@ S014. Add link feedback storage and apply command
 S015. Add CLI command link-notes
 S016. Add review-links dashboard command
 S017. Add tests and README/helper documentation
+S018. Add visualizer current settings save/load/reset/export/import
+S019. Add link evaluation data model and JSONL writer
+S020. Add deterministic link pre-evaluation
+S021. Add remote LLM link evaluator prompt and parser as the default evaluator path
+S022. Add Claude escalation for suspicious/high-value evaluations
+S023. Add evaluation_events.jsonl event writer
+S024. Add visualizer evaluation layer live/replay mode
+S025. Add graph snapshot evaluation metadata merge
 ```
 
-## 9. Tests Required
+## 10. Tests Required
 
 - candidate retrieval by metadata
 - candidate retrieval by tag overlap
@@ -1249,8 +1569,17 @@ S017. Add tests and README/helper documentation
 - `--dry-run` writes nothing
 - feedback reject prevents re-suggestion
 - Obsidian dashboard note generation
+- visualizer current settings save/load/reset
+- visualizer settings JSON export/import validation
+- deterministic evaluator flags suspicious links
+- LLM evaluator output validation
+- evaluation score threshold behavior
+- Claude evaluator escalation conditions
+- evaluation_events.jsonl append
+- knowledge_graph.json includes optional evaluation metadata
+- visualizer evaluation layer renders evaluated edge styles
 
-## 10. Definition of Done
+## 11. Definition of Done
 
 ```bash
 secondbrain-agent link-notes --dry-run --limit 5
@@ -1275,7 +1604,29 @@ secondbrain-agent review-links
 
 위 명령은 pending link candidates와 recent semantic links를 Obsidian dashboard로 보여줘야 한다.
 
-## 11. 구현 원칙
+```bash
+secondbrain-agent evaluate-links --dry-run --limit 20
+```
+
+위 명령은 기본적으로 configured evaluator LLM을 호출하고, note를 수정하지 않은 채 edge별 evaluation score, verdict, rationale을 보여줘야 한다.
+
+```bash
+secondbrain-agent evaluate-links --dry-run --limit 20 --no-llm
+```
+
+위 명령은 LLM 없이 deterministic-only 평가를 수행해야 한다.
+
+`evaluate-links`를 실행하면 다음을 생성할 수 있어야 한다.
+
+```text
+- _Agent/Graph/link_evaluations.jsonl
+- _Agent/Graph/evaluation_events.jsonl
+- optional evaluation metadata in _Agent/Graph/knowledge_graph.json
+```
+
+Visualizer는 current settings를 저장/복원할 수 있어야 하며, evaluation layer를 통해 평가 중인 node/link와 평가 결과를 보여줘야 한다.
+
+## 12. 구현 원칙
 
 - Remote LLM은 factual extraction과 compression에 집중한다.
 - Claude는 governance와 linking strategy에 집중한다.
@@ -1287,3 +1638,8 @@ secondbrain-agent review-links
 - `_Agent/Graph`에는 weak/candidate/graph-only edge까지 보존하고, visualization에 필요한 node/edge metadata를 포함한다.
 - 모든 자동 결정은 confidence와 rationale을 기록한다.
 - 사용자가 approve/reject/correct할 수 있는 review flow를 유지한다.
+- Evaluator 결과는 note frontmatter/body에 쓰지 않고 graph layer에만 저장한다.
+- Link confidence와 evaluation quality는 별도 값으로 유지한다.
+- Visualizer current settings는 graph data와 분리하고 local/session profile로 관리한다.
+- Evaluator는 기본적으로 LLM을 사용하며, deterministic precheck는 LLM 입력과 fallback audit으로 사용한다.
+- Evaluator 설정은 `evaluator:` config block에서 관리하고, `evaluator.llm`이 없으면 top-level `llm` 설정을 상속한다.

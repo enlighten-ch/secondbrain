@@ -1,4 +1,4 @@
-import type { GraphEdge, GraphFilters, GraphNode, PreparedGraph, RawEdge, RawGraph } from "./types";
+import type { GraphEdge, GraphFilters, GraphNode, NodeColorMode, PreparedGraph, RawEdge, RawGraph } from "./types";
 
 const ALL = "__all__";
 
@@ -13,11 +13,19 @@ export const defaultFilters: GraphFilters = {
   nodeSizeScale: 1,
   linkWidthScale: 1,
   linkOpacityScale: 1,
+  nodeColorMode: "type",
+  nodeColorOverrides: {},
+  categoryFocusUnrelatedLinkOpacity: 0.2,
   chargeStrength: -90,
   linkDistance: 90,
   autoRotate: false,
   rotationAxis: "y",
   rotationRate: 0.08,
+  showMultiNeighborLinks: true,
+  neuralActivation: false,
+  activationRate: 1.2,
+  performanceMode: true,
+  settleSeconds: 8,
 };
 
 export function allValue(): string {
@@ -99,23 +107,91 @@ export function nodeRadius(node: GraphNode, scale: number): number {
 }
 
 export function edgeWidth(edge: GraphEdge, scale: number): number {
-  return (0.35 + edgeStrength(edge) * 3.2) * scale;
+  const strength = edgeStrength(edge);
+  return (0.18 + Math.pow(strength, 1.7) * 5.2) * scale;
 }
 
 export function edgeAlpha(edge: GraphEdge, scale: number): number {
-  return clamp((0.12 + edgeStrength(edge) * 0.72) * scale, 0.05, 0.95);
+  const strength = edgeStrength(edge);
+  return clamp((0.05 + Math.pow(strength, 1.25) * 0.9) * scale, 0.04, 0.98);
 }
 
 export function edgeStrength(edge: Pick<GraphEdge, "strength" | "confidence">): number {
   return clamp(Number(edge.strength ?? edge.confidence ?? 0), 0, 1);
 }
 
-export function nodeColor(node: GraphNode): string {
+export function nodeColor(
+  node: GraphNode,
+  mode: NodeColorMode = "type",
+  overrides: Record<string, string> = {},
+): string {
+  const override = overrides[nodeColorOverrideKey(node, mode)];
+  if (isHexColor(override)) return override;
+  if (mode === "project") return categoricalColor(node.project || "No project", "project");
+  if (mode === "area") return categoricalColor(node.area || "No area", "area");
+  if (mode === "salience") return salienceColor(node.salience);
   if (node.type === "project") return "#ffcc66";
   if (node.type === "area") return "#8bd3ff";
-  if (node.salience === "critical") return "#ff7a90";
-  if (node.salience === "high") return "#9df28f";
+  return salienceColor(node.salience);
+}
+
+export function nodeColorLabel(node: GraphNode, mode: NodeColorMode): string {
+  if (mode === "project") return node.project || "No project";
+  if (mode === "area") return node.area || "No area";
+  if (mode === "salience") return node.salience || "normal";
+  if (node.type === "project") return "project";
+  if (node.type === "area") return "area";
+  if (node.salience === "critical") return "critical";
+  if (node.salience === "high") return "high";
+  return node.type || "note";
+}
+
+export function colorOverrideKey(mode: NodeColorMode, label: string): string {
+  return `${mode}:${label}`;
+}
+
+export function nodeColorOverrideKey(node: GraphNode, mode: NodeColorMode): string {
+  return colorOverrideKey(mode, nodeColorLabel(node, mode));
+}
+
+function salienceColor(salience: string | undefined): string {
+  if (salience === "critical") return "#ff7a90";
+  if (salience === "high") return "#9df28f";
   return "#b8c7ff";
+}
+
+function categoricalColor(value: string, seed: string): string {
+  const palette = [
+    "#8bd3ff",
+    "#ffcc66",
+    "#9df28f",
+    "#ff7a90",
+    "#c79bff",
+    "#75ddbf",
+    "#ffafd9",
+    "#ff8b6d",
+    "#7fe5f0",
+    "#f6e27f",
+    "#7fb3ff",
+    "#d8f5a2",
+    "#f0a6ff",
+    "#a8e0d4",
+  ];
+  const index = Math.abs(hashString(`${seed}:${value}`)) % palette.length;
+  return palette[index];
+}
+
+function isHexColor(value: unknown): value is string {
+  return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value);
+}
+
+function hashString(value: string): number {
+  let hash = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = (hash << 5) - hash + value.charCodeAt(index);
+    hash |= 0;
+  }
+  return hash;
 }
 
 export function relationColor(relation: string, alpha: number): string {

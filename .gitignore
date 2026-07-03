@@ -16,6 +16,7 @@ imports/
 imports/*.json
 imports/*.zip
 imports/.manifest.json
+secrets/
 tests/test_ralph_runner.py
 scripts/ralph/.last-branch
 visualizer/tmp/

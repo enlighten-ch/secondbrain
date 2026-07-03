@@ -15,6 +15,142 @@ importer:
   # Path to the import manifest (tracks already-imported conversations)
   manifest_path: "./imports/.manifest.json"
 
+gmail_export:
+  enabled: true
+  credentials_path: "./secrets/google_oauth_client.json"
+  token_path: "./secrets/gmail_token.json"
+  scopes:
+    - "https://www.googleapis.com/auth/gmail.readonly"
+  query:
+    subject: "ChatGPT - Your data export is ready"
+    newer_than_days: 14
+    from_addresses:
+      - "noreply@tm.openai.com"
+      - "noreply@openai.com"
+  download_dir: "./imports/chatgpt_exports"
+  extract_dir: "./imports/chatgpt_exports/extracted"
+  manifest_path: "./imports/chatgpt_exports/.manifest.json"
+  keep_zip: true
+  auto_extract: true
+  download_strategy: "manual"
+  user_download:
+    enabled: true
+    downloads_dir: "~/Downloads"
+    open_command: "xdg-open"
+    wait_timeout_seconds: 0
+    auto_register_latest_zip: false
+
+secondbrain_browser:
+  enabled: true
+  graph_path: "_Agent/Graph/knowledge_graph.json"
+  status_path: "_Agent/Secondbrain/status.json"
+  status_poll_interval_ms: 2000
+  action_mode: "local_service"
+  local_service_url: "http://127.0.0.1:8765"
+  action_service_url: "http://127.0.0.1:8766"
+  show_export_notifications: true
+  show_pipeline_status: true
+  show_dreaming_overlay: true
+  default_view:
+    node_color_by: "area"
+    edge_width_by: "confidence"
+    highlight_selected_neighbors: true
+  visualizer:
+    # These values are loaded by Secondbrain Browser through
+    # `secondbrain-agent browser-service` /settings.
+    filters:
+      project: "__all__"
+      area: "__all__"
+      relation: "__all__"
+      minStrength: 0.6
+      includeGraphOnly: true
+      includeWeakSimilarity: false
+      showIsolated: false
+      nodeSizeScale: 1
+      linkWidthScale: 1
+      linkOpacityScale: 1
+      nodeColorMode: "type"
+      nodeColorOverrides: {}
+      categoryFocusUnrelatedLinkOpacity: 0.2
+      chargeStrength: -90
+      linkDistance: 90
+      autoRotate: false
+      rotationAxis: "y"
+      rotationRate: 0.08
+      showMultiNeighborLinks: true
+      neuralActivation: false
+      activationRate: 1.2
+      performanceMode: true
+      settleSeconds: 8
+    cycle:
+      enabled: false
+      intervalMinutes: 360
+  # Browser action buttons. The browser reads this list through
+  # `secondbrain-agent browser-service`, and the service only runs these
+  # allowlisted commands. Commands are secondbrain-agent subcommands; do not
+  # include arbitrary shell syntax.
+  actions:
+    - id: "check_gmail_export"
+      label: "Check Gmail export"
+      command: "fetch-chatgpt-export"
+    - id: "open_chatgpt_export"
+      label: "Open export link"
+      command: "fetch-chatgpt-export --open-link"
+    - id: "register_chatgpt_export"
+      label: "Register downloaded zip"
+      command: "fetch-chatgpt-export --register-zip {zip_path}"
+      requires_zip_path: true
+    - id: "secondbrain_once"
+      label: "Run one cycle"
+      command: "secondbrain --once"
+    - id: "run_import"
+      label: "Run import"
+      command: "import"
+    - id: "run_summarize"
+      label: "Run summarize"
+      command: "process --limit 20"
+    - id: "run_classify"
+      label: "Run classify"
+      command: "classify-notes --limit 50"
+    - id: "run_link"
+      label: "Run link"
+      command: "link-notes --limit 50"
+    - id: "refresh_knowledge_graph"
+      label: "Refresh KG"
+      command: "refresh-knowledge-graph"
+    - id: "evaluate_links"
+      label: "Evaluate links"
+      command: "evaluate-links"
+
+secondbrain:
+  enabled: true
+  scheduler:
+    enabled: false
+    tick_seconds: 60
+    run_on_start: true
+    state_path: "_Agent/Secondbrain/status.json"
+  gpt_export_fetch:
+    enabled: true
+    interval_minutes: 360
+    newer_than_days: 14
+    run_on_start_if_never_run: true
+    jitter_seconds: 60
+    skip_if_previous_download_unprocessed: true
+  update:
+    run_import: true
+    run_process: true
+    run_classify: true
+    run_link: true
+    run_refresh_graph: true
+    run_evaluate: false
+    process_limit: 20
+    classify_limit: 50
+    link_limit: 50
+    evaluate_limit: 100
+    stop_on_error: true
+    write_report: true
+    report_dir: "_Agent/logs"
+
 llm:
   # Provider protocol:
   # - "openai_compatible": any server exposing an OpenAI-compatible
@@ -218,6 +354,41 @@ linker:
   relation_auto_link_default_threshold: 0.60
   relation_auto_link_excluded:
     - weak_semantic_similarity
+
+evaluator:
+  enabled: true
+  # Evaluator uses LLM by default because semantic link quality is a judgment task.
+  # Use `secondbrain-agent evaluate-links --no-llm` for a deterministic-only audit.
+  use_llm: true
+  # Reuse linker.graph_dir by default. Set this only when evaluation files live elsewhere.
+  graph_dir: "_Agent/Graph"
+  # Evaluate all links by default. Set true to evaluate only deterministic suspicious edges.
+  only_suspicious: false
+  # Write visualizer replay events to _Agent/Graph/evaluation_events.jsonl.
+  write_events: true
+  # Merge latest evaluation score into _Agent/Graph/knowledge_graph.json.
+  merge_snapshot: true
+  # Live visualizer communication bus. This mimics a ROS-style topic/service
+  # over local TCP/IP:
+  # - topic:  GET /events  (SSE stream)
+  # - service: GET /state, GET /health
+  event_bus:
+    enabled: true
+    host: "127.0.0.1"
+    port: 8765
+    topic_path: "/events"
+    state_path: "/state"
+    health_path: "/health"
+  # Optional per-run cap. Null or empty means no config-level cap.
+  max_edges_per_run:
+  # Optional LLM override. If omitted, evaluator inherits the top-level llm config.
+  # llm:
+  #   provider: "openai_compatible"
+  #   base_url: "http://127.0.0.1:11435/v1"
+  #   model: "mistral-small3.2:24b"
+  #   temperature: 0.1
+  #   timeout_seconds: 300
+  #   max_output_tokens: 1024
   # Optional per-relation overrides.
   relation_auto_link_thresholds:
     supports_concept: 0.60

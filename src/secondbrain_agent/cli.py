@@ -14,8 +14,17 @@ import click
 import yaml
 from dotenv import load_dotenv
 
+from secondbrain_agent.event_bus import EventBusConfig, EvaluationEventBus
 from secondbrain_agent.action_extractor import ActionItemExtractor
+from secondbrain_agent.browser_service import BrowserActionService, BrowserServiceConfig
 from secondbrain_agent.classifier import Classifier
+from secondbrain_agent.gmail_export import (
+    FetchResult,
+    config_from_mapping as gmail_export_config_from_mapping,
+    fetch_latest_export,
+    open_export_link,
+    register_downloaded_zip,
+)
 from secondbrain_agent.importers import chatgpt as chatgpt_importer
 from secondbrain_agent.importers import claude as claude_importer
 from secondbrain_agent.llm import (
@@ -24,6 +33,16 @@ from secondbrain_agent.llm import (
     OllamaProvider,
     OpenAICompatibleProvider,
     OpenAIProvider,
+)
+from secondbrain_agent.link_evaluator import (
+    evaluate_edge_deterministic,
+    evaluate_edge_with_llm,
+    evaluation_progress_events,
+    merge_latest_evaluations_into_snapshot,
+    read_semantic_edge_events,
+    resolve_edge_notes,
+    write_evaluation_events,
+    write_link_evaluations,
 )
 from secondbrain_agent.linker import (
     ALLOWED_RELATIONS,
@@ -77,6 +96,14 @@ from secondbrain_agent.summarizer import (
     summarize_conversation_with_metadata,
     summary_note_filename,
     write_summary_note,
+)
+from secondbrain_agent.secondbrain import (
+    config_from_mapping as secondbrain_config_from_mapping,
+    is_fetch_due,
+    next_fetch_due_at,
+    now_iso as secondbrain_now_iso,
+    read_status as read_secondbrain_status,
+    update_status as update_secondbrain_status,
 )
 from secondbrain_agent.permanent_candidate import (
     PermanentCandidateGenerator,
@@ -242,26 +269,29 @@ def _llm_max_output_tokens(llm_cfg: dict) -> int:
 
 def _build_llm_provider(cfg: dict) -> LLMProvider:
     llm_cfg = _llm_config(cfg)
-    provider_name = _llm_provider_name(cfg)
-    max_output_tokens = _llm_max_output_tokens(llm_cfg)
+    return _build_llm_provider_from_config(llm_cfg, "llm")
 
+
+def _build_llm_provider_from_config(llm_cfg: dict, context: str) -> LLMProvider:
+    provider_name = str(_required(llm_cfg, "provider", context)).lower()
+    max_output_tokens = _llm_max_output_tokens(llm_cfg)
     if provider_name == "openai":
         api_key = os.environ.get("OPENAI_API_KEY", "")
         if not api_key:
             raise click.ClickException("OPENAI_API_KEY not set. Add it to .env or environment.")
         return OpenAIProvider(
             api_key=api_key,
-            model=str(_required(llm_cfg, "model", "llm")),
+            model=str(_required(llm_cfg, "model", context)),
             max_output_tokens=max_output_tokens,
         )
 
     if provider_name == "ollama":
         return OllamaProvider(
-            model=str(_required(llm_cfg, "model", "llm")),
-            base_url=str(_required(llm_cfg, "base_url", "llm")),
-            temperature=_required_float(llm_cfg, "temperature", "llm"),
-            num_ctx=_required_int(llm_cfg, "num_ctx", "llm"),
-            timeout_seconds=_required_int(llm_cfg, "timeout_seconds", "llm"),
+            model=str(_required(llm_cfg, "model", context)),
+            base_url=str(_required(llm_cfg, "base_url", context)),
+            temperature=_required_float(llm_cfg, "temperature", context),
+            num_ctx=_required_int(llm_cfg, "num_ctx", context),
+            timeout_seconds=_required_int(llm_cfg, "timeout_seconds", context),
             max_output_tokens=max_output_tokens,
         )
 
@@ -272,11 +302,11 @@ def _build_llm_provider(cfg: dict) -> LLMProvider:
             or None
         )
         return OpenAICompatibleProvider(
-            model=str(_required(llm_cfg, "model", "llm")),
-            base_url=str(_required(llm_cfg, "base_url", "llm")),
+            model=str(_required(llm_cfg, "model", context)),
+            base_url=str(_required(llm_cfg, "base_url", context)),
             api_key=api_key,
-            temperature=_required_float(llm_cfg, "temperature", "llm"),
-            timeout_seconds=_required_int(llm_cfg, "timeout_seconds", "llm"),
+            temperature=_required_float(llm_cfg, "temperature", context),
+            timeout_seconds=_required_int(llm_cfg, "timeout_seconds", context),
             max_output_tokens=max_output_tokens,
         )
 
@@ -623,6 +653,115 @@ def _linker_settings(linker_cfg: dict) -> dict[str, object]:
     }
 
 
+def _evaluator_config(cfg: dict) -> dict:
+    evaluator_cfg = cfg.get("evaluator", {}) or {}
+    if not isinstance(evaluator_cfg, dict):
+        raise click.ClickException("Invalid config value: evaluator must be a map.")
+    return evaluator_cfg
+
+
+def _evaluator_graph_dir(cfg: dict, linker_cfg: dict, evaluator_cfg: dict) -> Path:
+    vault_path = Path(cfg["obsidian"]["vault_path"])
+    graph_dir = evaluator_cfg.get("graph_dir") or linker_cfg.get("graph_dir", "_Agent/Graph")
+    return vault_path / str(graph_dir)
+
+
+def _evaluator_use_llm(evaluator_cfg: dict) -> bool:
+    return _optional_bool(evaluator_cfg.get("use_llm", True), "evaluator.use_llm")
+
+
+def _evaluator_only_suspicious(evaluator_cfg: dict) -> bool:
+    return _optional_bool(evaluator_cfg.get("only_suspicious", False), "evaluator.only_suspicious")
+
+
+def _evaluator_write_events(evaluator_cfg: dict) -> bool:
+    return _optional_bool(evaluator_cfg.get("write_events", True), "evaluator.write_events")
+
+
+def _evaluator_merge_snapshot(evaluator_cfg: dict) -> bool:
+    return _optional_bool(evaluator_cfg.get("merge_snapshot", True), "evaluator.merge_snapshot")
+
+
+def _evaluator_event_bus_config(evaluator_cfg: dict) -> EventBusConfig:
+    event_bus = evaluator_cfg.get("event_bus", {}) or {}
+    if not isinstance(event_bus, dict):
+        raise click.ClickException("Invalid config value: evaluator.event_bus must be a map.")
+    return EventBusConfig(
+        enabled=_optional_bool(event_bus.get("enabled", True), "evaluator.event_bus.enabled"),
+        host=str(event_bus.get("host", "127.0.0.1")),
+        port=int(event_bus.get("port", 8765)),
+        topic_path=str(event_bus.get("topic_path", "/events")),
+        state_path=str(event_bus.get("state_path", "/state")),
+        health_path=str(event_bus.get("health_path", "/health")),
+    )
+
+
+def _evaluator_max_edges(evaluator_cfg: dict) -> int | None:
+    value = evaluator_cfg.get("max_edges_per_run")
+    if value in (None, ""):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise click.ClickException(
+            "Invalid config value: evaluator.max_edges_per_run must be an integer."
+        ) from exc
+    return parsed if parsed > 0 else None
+
+
+def _evaluator_llm_config(cfg: dict, evaluator_cfg: dict) -> dict:
+    override = evaluator_cfg.get("llm")
+    if override in (None, ""):
+        return dict(_llm_config(cfg))
+    if not isinstance(override, dict):
+        raise click.ClickException("Invalid config value: evaluator.llm must be a map.")
+    merged = dict(_llm_config(cfg))
+    merged.update(override)
+    return merged
+
+
+def _build_evaluator_llm_provider(cfg: dict, evaluator_cfg: dict) -> LLMProvider:
+    return _build_llm_provider_from_config(
+        _evaluator_llm_config(cfg, evaluator_cfg),
+        "evaluator.llm",
+    )
+
+
+def _evaluator_settings(cfg: dict, linker_cfg: dict, evaluator_cfg: dict) -> dict[str, object]:
+    llm_cfg = _evaluator_llm_config(cfg, evaluator_cfg)
+    event_bus = _evaluator_event_bus_config(evaluator_cfg)
+    settings: dict[str, object] = {
+        "evaluator.graph_dir": str(_evaluator_graph_dir(cfg, linker_cfg, evaluator_cfg)),
+        "evaluator.use_llm": _evaluator_use_llm(evaluator_cfg),
+        "evaluator.only_suspicious": _evaluator_only_suspicious(evaluator_cfg),
+        "evaluator.write_events": _evaluator_write_events(evaluator_cfg),
+        "evaluator.merge_snapshot": _evaluator_merge_snapshot(evaluator_cfg),
+        "evaluator.max_edges_per_run": _evaluator_max_edges(evaluator_cfg) or "(none)",
+        "evaluator.event_bus": (
+            f"enabled={event_bus.enabled}, "
+            f"url=http://{event_bus.host}:{event_bus.port}{event_bus.topic_path}"
+        ),
+        "evaluator.llm.provider": llm_cfg.get("provider", "(unset)"),
+        "evaluator.llm.model": llm_cfg.get("model", "(unset)"),
+    }
+    for key in ("base_url", "temperature", "timeout_seconds", "max_output_tokens"):
+        if key in llm_cfg:
+            settings[f"evaluator.llm.{key}"] = llm_cfg.get(key)
+    return settings
+
+
+def _optional_bool(value: object, context: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "yes", "1", "on"}:
+            return True
+        if normalized in {"false", "no", "0", "off"}:
+            return False
+    raise click.ClickException(f"Invalid config value: {context} must be a boolean.")
+
+
 @click.group()
 @click.option(
     "--config", "config_path", default="config.yaml", show_default=True,
@@ -694,6 +833,456 @@ def import_cmd(ctx: click.Context, dry_run: bool) -> None:
 
     verb = "would import" if dry_run else "imported"
     click.echo(f"\nDone: {written} {verb}, {skipped} skipped (of {total} total).")
+
+
+def _run_fetch_chatgpt_export(
+    ctx: click.Context,
+    *,
+    dry_run: bool,
+    newer_than_days: int | None,
+    limit: int,
+    force: bool,
+    open_link: bool,
+    register_zip: Path | None,
+) -> FetchResult | None:
+    cfg = ctx.obj["cfg"]
+    gmail_cfg = cfg.get("gmail_export", {}) or {}
+    if not bool(gmail_cfg.get("enabled", True)):
+        click.echo("[Gmail Export] disabled by config: gmail_export.enabled=false")
+        return None
+    base_dir = Path(ctx.obj["config_path"]).parent
+    settings = gmail_export_config_from_mapping(gmail_cfg, base_dir=base_dir)
+    _print_run_settings(
+        ctx,
+        "fetch-chatgpt-export",
+        {
+            "dry_run": dry_run,
+            "newer_than_days": newer_than_days if newer_than_days is not None else settings.newer_than_days,
+            "limit": limit,
+            "force": force,
+            "download_dir": settings.download_dir,
+            "manifest_path": settings.manifest_path,
+            "download_strategy": settings.download_strategy,
+            "user_download.downloads_dir": settings.user_download.downloads_dir,
+            "user_download.open_command": settings.user_download.open_command,
+            "user_download.auto_register_latest_zip": settings.user_download.auto_register_latest_zip,
+        },
+    )
+    result = fetch_latest_export(
+        settings,
+        dry_run=True if (open_link or register_zip) else dry_run,
+        force=force,
+        limit=limit,
+        newer_than_days=newer_than_days,
+    )
+    if open_link:
+        if not result.message:
+            raise click.ClickException(result.reason or "No ChatGPT export link found.")
+        if dry_run:
+            result = FetchResult(
+                result.message,
+                "would_open_link",
+                planned_path=result.planned_path,
+                user_action_required=result.user_action_required,
+                download_url_hash=result.download_url_hash,
+                dry_run=True,
+            )
+        else:
+            open_export_link(settings, result.message)
+            result = FetchResult(
+                result.message,
+                "opened_link",
+                planned_path=result.planned_path,
+                user_action_required="download_chatgpt_export",
+                download_url_hash=result.message.download_url_hash,
+                reason="Opened the export link in the system browser.",
+            )
+    if register_zip:
+        if not result.message:
+            raise click.ClickException(result.reason or "No ChatGPT export email found for this zip registration.")
+        result = register_downloaded_zip(settings, register_zip, result.message, dry_run=dry_run, force=force)
+    _update_export_status_from_result(ctx, result, dry_run=dry_run)
+    click.echo(_format_gmail_export_result(result))
+    return result
+
+
+@main.command(name="fetch-chatgpt-export")
+@click.option("--dry-run", is_flag=True, help="Find the latest export email without writing status or registering files.")
+@click.option("--newer-than-days", type=int, default=None, help="Override Gmail newer_than window.")
+@click.option("--limit", type=int, default=5, show_default=True, help="Maximum Gmail messages to inspect.")
+@click.option("--force", is_flag=True, help="Re-register even if manifest already has the export.")
+@click.option("--open-link", is_flag=True, help="Open the latest export link in the system browser.")
+@click.option(
+    "--register-zip",
+    type=click.Path(path_type=Path, dir_okay=False, exists=False),
+    default=None,
+    help="Register a manually downloaded ChatGPT export zip.",
+)
+@click.pass_context
+def fetch_chatgpt_export(
+    ctx: click.Context,
+    dry_run: bool,
+    newer_than_days: int | None,
+    limit: int,
+    force: bool,
+    open_link: bool,
+    register_zip: Path | None,
+) -> None:
+    """Detect the latest ChatGPT data export email and request/register user download."""
+    _run_fetch_chatgpt_export(
+        ctx,
+        dry_run=dry_run,
+        newer_than_days=newer_than_days,
+        limit=limit,
+        force=force,
+        open_link=open_link,
+        register_zip=register_zip,
+    )
+
+
+def _format_gmail_export_result(result: FetchResult) -> str:
+    lines = ["[Gmail Export]", f"status: {result.status}"]
+    if result.message:
+        lines.extend(
+            [
+                f"subject: {result.message.subject}",
+                f"received: {result.message.received_at}",
+                f"message_id: {result.message.message_id}",
+                "download_link: found",
+            ]
+        )
+    else:
+        lines.append("download_link: not_found")
+    if result.planned_path:
+        lines.append(f"planned_path: {result.planned_path}")
+    if result.user_action_required:
+        lines.append(f"user_action_required: {result.user_action_required}")
+    if result.download_url_hash:
+        lines.append(f"download_url_hash: {result.download_url_hash}")
+    if result.downloaded_path:
+        lines.append(f"downloaded_path: {result.downloaded_path}")
+    if result.extracted_dir:
+        lines.append(f"extracted_dir: {result.extracted_dir}")
+    if result.suggested_filename:
+        lines.append(f"suggested_filename: {result.suggested_filename}")
+    if result.sha256:
+        lines.append(f"sha256: {result.sha256}")
+    if result.reason:
+        lines.append(f"reason: {result.reason}")
+    return "\n".join(lines)
+
+
+def _update_export_status_from_result(ctx: click.Context, result: FetchResult, *, dry_run: bool) -> None:
+    if dry_run:
+        return
+    cfg = ctx.obj["cfg"]
+    vault_path = Path(cfg["obsidian"]["vault_path"])
+    sb_cfg = secondbrain_config_from_mapping(cfg, vault_path=vault_path)
+    if result.status in {"download_required", "opened_link"} and result.message:
+        update_secondbrain_status(
+            sb_cfg.state_path,
+            status="waiting_for_user",
+            current_cycle="idle",
+            current_step="waiting_for_user_download",
+            user_action_required="download_chatgpt_export",
+            notification={
+                "severity": "action_required",
+                "title": "새 ChatGPT data export가 준비되었습니다",
+                "message": "일반 브라우저에서 OpenAI export 파일을 다운로드한 뒤 zip 파일을 등록하세요.",
+                "action_label": "다운로드 링크 열기",
+                "secondary_action_label": "zip 파일 등록",
+            },
+            last_gpt_export_fetch_status=result.status,
+            last_gpt_export_fetch_completed_at=datetime.now(timezone.utc).isoformat(),
+            chatgpt_export={
+                "ready": True,
+                "message_id": result.message.message_id,
+                "subject": result.message.subject,
+                "received_at": result.message.received_at,
+                "download_url_hash": result.message.download_url_hash,
+                "planned_path": str(result.planned_path or ""),
+            },
+        )
+    elif result.status == "registered" and result.message:
+        update_secondbrain_status(
+            sb_cfg.state_path,
+            status="export_registered",
+            current_step="",
+            user_action_required="",
+            notification={
+                "severity": "success",
+                "title": "ChatGPT data export zip이 등록되었습니다",
+                "message": str(result.downloaded_path or "등록된 zip 파일을 확인했습니다."),
+            },
+            last_gpt_export_fetch_status=result.status,
+            last_gpt_export_fetch_completed_at=datetime.now(timezone.utc).isoformat(),
+            chatgpt_export={
+                "ready": False,
+                "message_id": result.message.message_id,
+                "subject": result.message.subject,
+                "received_at": result.message.received_at,
+                "download_url_hash": result.message.download_url_hash,
+                "registered_zip_path": str(result.downloaded_path or ""),
+                "sha256": result.sha256,
+            },
+        )
+    else:
+        notification = _gmail_export_notification(result)
+        update_secondbrain_status(
+            sb_cfg.state_path,
+            status="idle",
+            current_cycle="idle",
+            current_step="gmail_export_checked",
+            user_action_required="",
+            notification=notification,
+            last_gpt_export_fetch_status=result.status,
+            last_gpt_export_fetch_completed_at=datetime.now(timezone.utc).isoformat(),
+            chatgpt_export={
+                "ready": False,
+                "message_id": result.message.message_id if result.message else "",
+                "subject": result.message.subject if result.message else "",
+                "received_at": result.message.received_at if result.message else "",
+                "download_url_hash": result.download_url_hash,
+                "planned_path": str(result.planned_path or ""),
+            },
+        )
+
+
+def _gmail_export_notification(result: FetchResult) -> dict[str, str]:
+    if result.status == "no_email":
+        return {
+            "severity": "info",
+            "title": "새 ChatGPT data export 메일이 없습니다",
+            "message": result.reason or "설정된 Gmail 검색 기간 안에서 export ready 메일을 찾지 못했습니다.",
+        }
+    if result.status == "already_registered":
+        return {
+            "severity": "success",
+            "title": "ChatGPT data export가 이미 등록되어 있습니다",
+            "message": result.reason or "가장 최근 export가 manifest에 이미 기록되어 있습니다.",
+        }
+    if result.status == "no_link":
+        return {
+            "severity": "warning",
+            "title": "ChatGPT export 메일에서 다운로드 링크를 찾지 못했습니다",
+            "message": result.reason or "메일 본문에 Download data export 링크가 없습니다.",
+        }
+    return {
+        "severity": "info",
+        "title": f"Gmail export 체크 완료: {result.status}",
+        "message": result.reason or "Gmail export 체크가 완료되었습니다.",
+    }
+
+
+@main.command(name="secondbrain")
+@click.option("--dry-run", is_flag=True, help="Plan one secondbrain cycle without writing files or calling LLMs.")
+@click.option("--once", is_flag=True, help="Run one cycle even when secondbrain.scheduler.enabled is true.")
+@click.option("--skip-fetch", is_flag=True, help="Skip GPT export fetch for this run.")
+@click.option("--skip-evaluate", is_flag=True, help="Skip link evaluation for this run.")
+@click.option("--process-limit", type=int, default=None, help="Override secondbrain.update.process_limit.")
+@click.option("--classify-limit", type=int, default=None, help="Override secondbrain.update.classify_limit.")
+@click.option("--link-limit", type=int, default=None, help="Override secondbrain.update.link_limit.")
+@click.pass_context
+def secondbrain(
+    ctx: click.Context,
+    dry_run: bool,
+    once: bool,
+    skip_fetch: bool,
+    skip_evaluate: bool,
+    process_limit: int | None,
+    classify_limit: int | None,
+    link_limit: int | None,
+) -> None:
+    """Operate the whole Secondbrain update cycle from one command."""
+    cfg = ctx.obj["cfg"]
+    vault_path = Path(cfg["obsidian"]["vault_path"])
+    sb_cfg = secondbrain_config_from_mapping(cfg, vault_path=vault_path)
+    if not sb_cfg.enabled:
+        click.echo("Secondbrain operation is disabled by config: secondbrain.enabled=false")
+        return
+    _print_run_settings(
+        ctx,
+        "secondbrain",
+        {
+            "dry_run": dry_run,
+            "once": once,
+            "state_path": sb_cfg.state_path,
+            "scheduler.enabled": sb_cfg.scheduler_enabled,
+            "scheduler.tick_seconds": sb_cfg.tick_seconds,
+            "gpt_export_fetch.interval_minutes": sb_cfg.fetch_interval_minutes,
+            "skip_fetch": skip_fetch,
+            "skip_evaluate": skip_evaluate,
+        },
+    )
+
+    while True:
+        _run_secondbrain_cycle(
+            ctx,
+            sb_cfg=sb_cfg,
+            dry_run=dry_run,
+            skip_fetch=skip_fetch,
+            skip_evaluate=skip_evaluate,
+            process_limit=process_limit,
+            classify_limit=classify_limit,
+            link_limit=link_limit,
+        )
+        if once or dry_run or not sb_cfg.scheduler_enabled:
+            break
+        time.sleep(max(1, sb_cfg.tick_seconds))
+
+
+@main.command(name="browser-service")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Host for the local browser action service.")
+@click.option("--port", default=8766, show_default=True, type=int, help="Port for the local browser action service.")
+@click.pass_context
+def browser_service(ctx: click.Context, host: str, port: int) -> None:
+    """Run a localhost action service for Secondbrain Browser buttons."""
+    config_path = Path(ctx.obj["config_path"])
+    service = BrowserActionService(
+        BrowserServiceConfig(
+            host=host,
+            port=port,
+            config_path=config_path,
+            workdir=config_path.parent,
+        )
+    )
+    click.echo(f"[Secondbrain Browser Service] {service.url}")
+    click.echo("Allowed actions are available at /actions. Press Ctrl+C to stop.")
+    try:
+        service.serve_forever()
+    except KeyboardInterrupt:
+        click.echo("\nBrowser service stopped.")
+
+
+def _run_secondbrain_cycle(
+    ctx: click.Context,
+    *,
+    sb_cfg,
+    dry_run: bool,
+    skip_fetch: bool,
+    skip_evaluate: bool,
+    process_limit: int | None,
+    classify_limit: int | None,
+    link_limit: int | None,
+) -> None:
+    status = read_secondbrain_status(sb_cfg.state_path)
+    fetch_due = is_fetch_due(sb_cfg, status)
+    update_secondbrain_status(
+        sb_cfg.state_path,
+        status="running",
+        current_cycle="running",
+        current_step="check",
+        cycle_started_at=secondbrain_now_iso(),
+        fetch_due=fetch_due,
+        next_fetch_due_at=next_fetch_due_at(sb_cfg, status),
+    )
+    plan = {
+        "fetch_export": "skipped" if skip_fetch else "due" if fetch_due else "not_due",
+        "import": sb_cfg.run_import,
+        "process": sb_cfg.run_process,
+        "classify-notes": sb_cfg.run_classify,
+        "link-notes": sb_cfg.run_link,
+        "refresh-knowledge-graph": sb_cfg.run_refresh_graph,
+        "evaluate-links": sb_cfg.run_evaluate and not skip_evaluate,
+    }
+    click.echo("[Secondbrain Plan]")
+    for key, value in plan.items():
+        click.echo(f"{key}: {value}")
+    if dry_run:
+        update_secondbrain_status(
+            sb_cfg.state_path,
+            status="dry_run_completed",
+            current_cycle="idle",
+            current_step="",
+            last_update_status="dry_run_completed",
+            last_update_completed_at=secondbrain_now_iso(),
+        )
+        return
+
+    try:
+        if fetch_due and not skip_fetch:
+            update_secondbrain_status(sb_cfg.state_path, current_step="fetch-chatgpt-export")
+            result = _run_fetch_chatgpt_export(
+                ctx,
+                dry_run=False,
+                newer_than_days=sb_cfg.fetch_newer_than_days,
+                limit=5,
+                force=False,
+                open_link=False,
+                register_zip=None,
+            )
+            update_secondbrain_status(
+                sb_cfg.state_path,
+                last_gpt_export_fetch_completed_at=secondbrain_now_iso(),
+                last_gpt_export_fetch_status=result.status if result else "skipped",
+            )
+            if result and result.user_action_required:
+                update_secondbrain_status(
+                    sb_cfg.state_path,
+                    status="waiting_for_user",
+                    current_cycle="idle",
+                    current_step="waiting_for_user_download",
+                    last_update_status="waiting_for_user",
+                    last_update_completed_at=secondbrain_now_iso(),
+                )
+                click.echo("[Secondbrain] waiting_for_user: download_chatgpt_export")
+                return
+        if sb_cfg.run_import:
+            update_secondbrain_status(sb_cfg.state_path, current_step="import")
+            ctx.invoke(import_cmd, dry_run=False)
+        if sb_cfg.run_process:
+            update_secondbrain_status(sb_cfg.state_path, current_step="process")
+            ctx.invoke(process, dry_run=False, limit=process_limit if process_limit is not None else sb_cfg.process_limit)
+        if sb_cfg.run_classify:
+            update_secondbrain_status(sb_cfg.state_path, current_step="classify-notes")
+            ctx.invoke(classify_notes, dry_run=False, limit=classify_limit if classify_limit is not None else sb_cfg.classify_limit)
+        if sb_cfg.run_link:
+            update_secondbrain_status(sb_cfg.state_path, current_step="link-notes")
+            ctx.invoke(
+                link_notes,
+                note_path=None,
+                limit=link_limit if link_limit is not None else sb_cfg.link_limit,
+                dry_run=False,
+                json_report=False,
+                include_sensitive=False,
+                force=False,
+            )
+        if sb_cfg.run_refresh_graph:
+            update_secondbrain_status(sb_cfg.state_path, current_step="refresh-knowledge-graph")
+            ctx.invoke(refresh_knowledge_graph)
+        if sb_cfg.run_evaluate and not skip_evaluate:
+            update_secondbrain_status(sb_cfg.state_path, current_step="evaluate-links")
+            ctx.invoke(
+                evaluate_links,
+                limit=sb_cfg.evaluate_limit,
+                dry_run=False,
+                use_llm=None,
+                only_suspicious=None,
+                write_events=None,
+                merge_snapshot=None,
+                json_report=False,
+            )
+        update_secondbrain_status(
+            sb_cfg.state_path,
+            status="completed",
+            current_cycle="idle",
+            current_step="",
+            last_update_status="completed",
+            last_update_completed_at=secondbrain_now_iso(),
+        )
+    except Exception as exc:
+        update_secondbrain_status(
+            sb_cfg.state_path,
+            status="failed",
+            current_cycle="idle",
+            current_step="failed",
+            last_update_status="failed",
+            last_error=str(exc),
+            last_update_completed_at=secondbrain_now_iso(),
+        )
+        if sb_cfg.stop_on_error:
+            raise
+        click.echo(f"[secondbrain error] {exc}")
 
 
 @main.command()
@@ -1913,6 +2502,260 @@ def refresh_knowledge_graph(ctx: click.Context) -> None:
     click.echo("Obsidian notes were not modified.")
 
 
+@main.command(name="evaluate-links")
+@click.option("--limit", type=int, default=None, help="Maximum semantic edges to evaluate.")
+@click.option("--dry-run", is_flag=True, help="Preview evaluations without writing graph files.")
+@click.option(
+    "--use-llm/--no-llm",
+    default=None,
+    help="Override evaluator.use_llm for this run.",
+)
+@click.option(
+    "--only-suspicious/--all-links",
+    default=None,
+    help="Evaluate only edges flagged by deterministic precheck.",
+)
+@click.option(
+    "--write-events/--no-write-events",
+    default=None,
+    help="Write evaluation_events.jsonl for visualizer replay.",
+)
+@click.option(
+    "--merge-snapshot/--no-merge-snapshot",
+    default=None,
+    help="Merge latest evaluation metadata into knowledge_graph.json.",
+)
+@click.option("--json-report", is_flag=True, help="Print a machine-readable JSON report.")
+@click.pass_context
+def evaluate_links(
+    ctx: click.Context,
+    limit: int | None,
+    dry_run: bool,
+    use_llm: bool | None,
+    only_suspicious: bool | None,
+    write_events: bool | None,
+    merge_snapshot: bool | None,
+    json_report: bool,
+) -> None:
+    """Evaluate semantic link quality without editing Obsidian notes."""
+    cfg = ctx.obj["cfg"]
+    vault_path, linker_cfg, _, _, _ = _linker_paths(cfg)
+    evaluator_cfg = _evaluator_config(cfg)
+    graph_dir = _evaluator_graph_dir(cfg, linker_cfg, evaluator_cfg)
+    effective_use_llm = _evaluator_use_llm(evaluator_cfg) if use_llm is None else use_llm
+    effective_only_suspicious = (
+        _evaluator_only_suspicious(evaluator_cfg)
+        if only_suspicious is None
+        else only_suspicious
+    )
+    effective_write_events = (
+        _evaluator_write_events(evaluator_cfg)
+        if write_events is None
+        else write_events
+    )
+    effective_merge_snapshot = (
+        _evaluator_merge_snapshot(evaluator_cfg)
+        if merge_snapshot is None
+        else merge_snapshot
+    )
+    event_bus_cfg = _evaluator_event_bus_config(evaluator_cfg)
+    effective_limit = limit if limit is not None else _evaluator_max_edges(evaluator_cfg)
+    _print_run_settings(
+        ctx,
+        "evaluate-links",
+        {
+            "dry_run": dry_run,
+            "writes_obsidian_notes": False,
+            "effective.limit": effective_limit if effective_limit is not None else "(none)",
+            **_evaluator_settings(cfg, linker_cfg, evaluator_cfg),
+            "effective.use_llm": effective_use_llm,
+            "effective.only_suspicious": effective_only_suspicious,
+            "effective.write_events": effective_write_events,
+            "effective.merge_snapshot": effective_merge_snapshot,
+        },
+    )
+    edge_events = read_semantic_edge_events(graph_dir)
+    if not edge_events:
+        click.echo("No semantic edge events found. Run link-notes first.")
+        return
+
+    event_bus = EvaluationEventBus(event_bus_cfg) if event_bus_cfg.enabled else None
+    if event_bus is not None:
+        event_bus.start()
+        click.echo(f"Evaluation event bus listening: {event_bus.url}")
+
+    provider = _build_evaluator_llm_provider(cfg, evaluator_cfg) if effective_use_llm else None
+    evaluations = []
+    skipped = 0
+    missing_notes = 0
+    started_at = time.monotonic()
+    total_candidates = len(edge_events)
+    try:
+        for edge_index, edge in enumerate(edge_events):
+            if effective_limit is not None and len(evaluations) >= effective_limit:
+                break
+            resolved = resolve_edge_notes(edge, vault_path)
+            if resolved is None:
+                missing_notes += 1
+                continue
+            source_rep, target_rep = resolved
+            _publish_evaluation_bus_event(
+                event_bus,
+                "select_source",
+                edge,
+                progress=0.05,
+                edge_index=edge_index,
+                total_edges=total_candidates,
+            )
+            _publish_evaluation_bus_event(
+                event_bus,
+                "scan_candidate",
+                edge,
+                progress=0.20,
+                edge_index=edge_index,
+                total_edges=total_candidates,
+            )
+            deterministic = evaluate_edge_deterministic(edge, source_rep, target_rep)
+            if effective_only_suspicious and deterministic.precheck_status != "suspicious":
+                skipped += 1
+                continue
+            click.echo(
+                _format_operation_progress(
+                    "평가진행",
+                    Path(str(edge.get("source") or "")),
+                    "LLM 평가중" if effective_use_llm else "deterministic 평가중",
+                    min(99, int((edge_index + 1) / max(total_candidates, 1) * 100)),
+                    item_index=edge_index,
+                    total_items=total_candidates,
+                    elapsed_seconds=time.monotonic() - started_at,
+                    item_label="edge",
+                )
+            )
+            _publish_evaluation_bus_event(
+                event_bus,
+                "evaluate_relation",
+                edge,
+                progress=0.45,
+                edge_index=edge_index,
+                total_edges=total_candidates,
+                stage="llm_waiting" if provider is not None and deterministic.precheck_status != "skip" else "deterministic",
+            )
+            if provider is not None and deterministic.precheck_status != "skip":
+                evaluation = evaluate_edge_with_llm(edge, source_rep, target_rep, provider)
+            else:
+                evaluation = deterministic
+            evaluations.append(evaluation)
+            if event_bus is not None:
+                for event in evaluation_progress_events(evaluation):
+                    event_bus.publish({
+                        **event,
+                        "edge_index": edge_index,
+                        "total_edges": total_candidates,
+                    })
+            if not dry_run:
+                write_link_evaluations(graph_dir, [evaluation])
+                if effective_write_events:
+                    write_evaluation_events(graph_dir, [evaluation])
+            click.echo(_format_link_evaluation_result(evaluation))
+    finally:
+        if event_bus is not None:
+            event_bus.publish(
+                {
+                    "event": "run_complete",
+                    "progress": 1.0,
+                    "evaluated": len(evaluations),
+                    "skipped_by_filter": skipped,
+                    "missing_note_pair": missing_notes,
+                }
+            )
+            event_bus.stop()
+
+    if not dry_run:
+        if effective_merge_snapshot:
+            merge_latest_evaluations_into_snapshot(graph_dir)
+        click.echo(f"Link evaluations written to: {graph_dir / 'link_evaluations.jsonl'}")
+        if effective_write_events:
+            click.echo(f"Evaluation events written to: {graph_dir / 'evaluation_events.jsonl'}")
+        if effective_merge_snapshot:
+            click.echo(f"Knowledge graph evaluation metadata updated: {graph_dir / 'knowledge_graph.json'}")
+    else:
+        click.echo("Dry-run: graph evaluation files were not written.")
+    click.echo(
+        f"Done: {len(evaluations)} edge(s) evaluated; "
+        f"{skipped} skipped_by_filter; {missing_notes} missing_note_pair."
+    )
+    if json_report:
+        click.echo(
+            json.dumps(
+                {
+                    "evaluated": [evaluation.to_event() for evaluation in evaluations],
+                    "skipped_by_filter": skipped,
+                    "missing_note_pair": missing_notes,
+                    "dry_run": dry_run,
+                    "use_llm": effective_use_llm,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+
+
+def _format_link_evaluation_result(evaluation) -> str:
+    lines = [
+        "[링크평가]",
+        f"source: {evaluation.source}",
+        f"target: {evaluation.target}",
+        f"relation: {evaluation.relation}",
+        f"link confidence: {evaluation.link_confidence:.2f}",
+        f"overall quality: {evaluation.overall_quality:.2f}",
+        f"verdict: {evaluation.verdict}",
+        f"precheck: {evaluation.precheck_status}",
+    ]
+    if evaluation.precheck_reasons:
+        lines.append("precheck reasons:")
+        for reason in evaluation.precheck_reasons:
+            lines.append(f"  - {reason}")
+    lines.extend(
+        [
+            "scores:",
+            f"  - semantic_relatedness: {evaluation.semantic_relatedness:.2f}",
+            f"  - reasonableness: {evaluation.reasonableness:.2f}",
+            f"  - knowledge_utility: {evaluation.knowledge_utility:.2f}",
+            f"  - relation_precision: {evaluation.relation_precision:.2f}",
+            f"  - evidence_grounding: {evaluation.evidence_grounding:.2f}",
+            f"rationale: {' '.join(evaluation.rationale.split())}",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _publish_evaluation_bus_event(
+    event_bus: EvaluationEventBus | None,
+    event_name: str,
+    edge: dict,
+    *,
+    progress: float,
+    edge_index: int,
+    total_edges: int,
+    stage: str | None = None,
+) -> None:
+    if event_bus is None:
+        return
+    payload = {
+        "event": event_name,
+        "source": str(edge.get("source") or ""),
+        "target": str(edge.get("target") or ""),
+        "relation": str(edge.get("relation") or ""),
+        "confidence": edge.get("confidence") or edge.get("strength"),
+        "progress": progress,
+        "edge_index": edge_index,
+        "total_edges": total_edges,
+    }
+    if stage:
+        payload["stage"] = stage
+    event_bus.publish(payload)
+
+
 @main.command(name="apply-link-feedback")
 @click.option("--dry-run", is_flag=True, help="Preview feedback application without writing files.")
 @click.pass_context
@@ -2106,3 +2949,7 @@ def scan(ctx: click.Context) -> None:
             f"  [{fmt}] {_display_export_path(path, imports_dir)} "
             f"— {len(conversations)} conversation(s)"
         )
+
+
+if __name__ == "__main__":
+    main()

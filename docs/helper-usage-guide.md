@@ -219,6 +219,7 @@ skip reason:
 
 ```bash
 secondbrain-agent link-notes
+secondbrain-agent evaluate-links
 secondbrain-agent sync-obsidian-links
 secondbrain-agent review-links
 secondbrain-agent apply-link-feedback
@@ -230,6 +231,7 @@ secondbrain-agent apply-link-feedback
 - raw chat note는 기본적으로 semantic linking 대상에서 제외한다.
 - Project/Area 분류 link는 만들지 않는다. 이 링크는 `classify-notes`가 담당한다.
 - 모든 edge는 `_Agent/Graph/semantic_edges.jsonl`과 `_Agent/Graph/knowledge_graph.json`에 기록한다.
+- link 품질 평가는 note에 쓰지 않고 `_Agent/Graph/link_evaluations.jsonl`과 `_Agent/Graph/evaluation_events.jsonl`에 기록한다.
 - `linker.write_obsidian: true`일 때 high-confidence link를 note frontmatter/body에 선택적으로 projection한다.
 - 처리 완료된 source note에는 `linking_status: completed`를 기록하고, 다음 실행부터 기본 skip한다.
 
@@ -263,6 +265,69 @@ secondbrain-agent link-notes --limit 5
 secondbrain-agent link-notes --limit 5 --json-report
 ```
 
+link 품질 평가:
+
+```bash
+secondbrain-agent evaluate-links --dry-run --limit 20
+secondbrain-agent evaluate-links --limit 100
+```
+
+기본 평가는 LLM을 호출한다. 의미적 깊이와 연결 합리성은 판단 작업이므로 `evaluator.use_llm: true`가 기본값이다.
+LLM 없이 빠른 deterministic audit만 수행하려면 `--no-llm`을 붙인다.
+
+```bash
+secondbrain-agent evaluate-links --dry-run --limit 20 --no-llm
+secondbrain-agent evaluate-links --limit 100 --only-suspicious
+```
+
+Evaluator 설정은 `config.yaml`의 별도 `evaluator:` 블록에서 관리한다.
+
+```yaml
+evaluator:
+  use_llm: true
+  graph_dir: "_Agent/Graph"
+  only_suspicious: false
+  write_events: true
+  merge_snapshot: true
+  event_bus:
+    enabled: true
+    host: "127.0.0.1"
+    port: 8765
+    topic_path: "/events"
+    state_path: "/state"
+    health_path: "/health"
+  max_edges_per_run:
+  # llm을 생략하면 top-level llm 설정을 상속한다.
+  # llm:
+  #   provider: "openai_compatible"
+  #   base_url: "http://127.0.0.1:11435/v1"
+  #   model: "mistral-small3.2:24b"
+```
+
+평가 결과:
+
+```text
+_Agent/Graph/link_evaluations.jsonl
+_Agent/Graph/evaluation_events.jsonl
+_Agent/Graph/knowledge_graph.json
+```
+
+`link_evaluations.jsonl`은 edge별 `overall_quality`, `semantic_relatedness`, `reasonableness`, `knowledge_utility`, `relation_precision`, `evidence_grounding`, `verdict`, `rationale`을 저장한다.
+
+`evaluation_events.jsonl`은 visualizer가 evaluator의 탐색 과정을 live/replay로 보여주기 위한 이벤트 로그다.
+Live visualizer는 이 파일을 tailing하지 않고, evaluator가 실행 중에 여는 TCP/IP event bus를 구독한다.
+
+Event bus 구조:
+
+```text
+topic/service base: http://127.0.0.1:8765
+topic:   GET /events   # Server-Sent Events stream
+service: GET /state    # latest evaluator event
+service: GET /health   # liveness check
+```
+
+Visualizer의 **Evaluator Live** 패널에서 topic URL을 확인하거나 수정할 수 있다.
+
 이미 생성된 graph link를 Obsidian note에 반영:
 
 ```bash
@@ -293,6 +358,8 @@ secondbrain-agent apply-link-feedback
 주의:
 
 - `link-notes`는 remote LLM을 호출한다.
+- `evaluate-links`는 기본적으로 LLM을 호출한다. `--no-llm`을 붙인 경우에만 deterministic-only로 동작한다.
+- `evaluate-links`는 Obsidian note를 수정하지 않는다. 평가 결과는 graph layer에만 저장한다.
 - `--dry-run`도 후보 판단을 위해 LLM을 호출하지만 파일은 쓰지 않는다.
 - 이미 `linking_status: completed`인 source note는 기본적으로 LLM 호출 전에 skip한다. 재처리가 필요하면 `--force`를 사용한다.
 - `sync-obsidian-links`는 LLM을 호출하지 않고 `_Agent/Graph/semantic_edges.jsonl`의 linked edge를 source note의 `related_links`, `semantic_links`, `## 관련 노트`에 반영한다.
@@ -327,3 +394,4 @@ secondbrain-agent classify-notes --limit 20 --dry-run
 | `scripts/edit_note_tags.py` | frontmatter `tags` 일괄 편집, sanitize, 한글 tag 영어 변환 | `--translate-korean` 사용 시 remote LLM 호출 |
 | `secondbrain-agent classify-notes` | Project/Area 링크, stale axis sync, deterministic linker metadata backfill | 신규/미분류 note에 local/remote LLM, 필요 시 Claude |
 | `secondbrain-agent link-notes` | note-to-note semantic edge 생성 및 graph export | 미완료 source note에 remote LLM, 필요 시 Claude |
+| `secondbrain-agent evaluate-links` | semantic edge 품질 평가, evaluation event 생성 | 기본 remote LLM, `--no-llm` 사용 시 없음 |
