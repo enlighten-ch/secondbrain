@@ -4,25 +4,509 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import yaml
 from click.testing import CliRunner
 
 from secondbrain_agent.cli import (
+    _adaptive_camera_context_window_seconds,
     _build_llm_provider,
+    _camera_context_hint,
+    _camera_context_hint_payload,
+    _context_realtime_sample_seconds,
+    _context_understanding_lines,
+    _current_camera_activity,
+    _current_typing_text,
     _format_classification_result,
     _format_classification_progress,
+    _history_for_camera_context,
     _llm_model_name,
+    _rolling_typing_event,
+    _update_typing_blocks,
     main,
 )
 from secondbrain_agent.domain_linking import CategoryProposal, DomainMatch, LinkDecision, read_note, write_note
 from secondbrain_agent.domain_linking import legacy_axes
 from secondbrain_agent.llm import OpenAICompatibleProvider
 from secondbrain_agent.llm import LLMProvider
+from secondbrain_agent.context_kernel import HANGUL_MODE_TOGGLE
+from secondbrain_agent.context_kernel import ActivityEvent, config_from_mapping as context_config_from_mapping, now_iso, write_events
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def test_context_terminal_typing_prefers_korean_display() -> None:
+    current = {
+        "typing_display": "한글 입력 내용이 그대로 보여야 함",
+        "typing_summary": "typing summary fallback",
+        "evidence_sources": ["typing_context"],
+    }
+
+    assert _current_typing_text(current) == "한글 입력 내용이 그대로 보여야 함"
+    lines = _context_understanding_lines(
+        current,
+        boundary=None,
+        detail="detailed",
+        sections=["evidence"],
+    )
+
+    assert any("한글 입력 내용이 그대로 보여야 함" in line for line in lines)
+
+
+def test_context_terminal_reports_ime_text_unavailable() -> None:
+    lines = _context_understanding_lines(
+        {
+            "typing_text_status": "text_unavailable_from_ime_composition",
+            "typing_capture_method": "xinput_keycode",
+            "evidence_sources": ["interaction"],
+        },
+        boundary=None,
+        detail="detailed",
+        sections=["evidence"],
+    )
+
+    assert "typing: key events detected, composed IME text unavailable from xinput_keycode" in lines
+
+
+def test_context_terminal_reports_camera_activity() -> None:
+    current = {
+        "camera_activity": {
+            "activity_type": "meeting",
+            "confidence": 0.82,
+            "summary": "Person appears to be in a video meeting.",
+            "context_window_seconds": 30,
+            "previous_result_count": 2,
+        },
+        "camera": {"available": True, "device_count": 1, "busy_count": 0},
+        "evidence_sources": ["active_window", "camera_activity"],
+    }
+
+    assert _current_camera_activity(current)["activity_type"] == "meeting"
+    lines = _context_understanding_lines(
+        current,
+        boundary=None,
+        detail="detailed",
+        sections=["signals", "evidence", "reasoning"],
+    )
+
+    assert "signals: app=- | window=- | camera=devices=1,busy=0" in lines
+    assert any(line.startswith("camera_activity: meeting | confidence=0.82") for line in lines)
+    assert any("context_window=30s" in line and "previous_results=2" in line for line in lines)
+    assert any("camera activity" in line for line in lines)
+
+
+def test_camera_context_window_resets_when_confidence_is_low() -> None:
+    assert _adaptive_camera_context_window_seconds([]) == 0
+    assert _adaptive_camera_context_window_seconds([{"confidence": 0.8}]) == 30
+    assert _adaptive_camera_context_window_seconds([{"confidence": 0.55}]) == 15
+    assert _adaptive_camera_context_window_seconds([{"confidence": 0.2}]) == 0
+
+
+def test_camera_history_omits_low_confidence_unknown_results() -> None:
+    now = time.monotonic()
+    history = _history_for_camera_context(
+        [
+            {"primary_label": "reading", "confidence": 0.8, "_monotonic": now},
+            {"primary_label": "unknown", "confidence": 0.9, "_monotonic": now},
+            {"primary_label": "coding", "confidence": 0.3, "_monotonic": now},
+            {"primary_label": "writing", "confidence": 0.7, "_monotonic": now},
+        ],
+        window_seconds=30,
+    )
+
+    assert [item["primary_label"] for item in history] == ["reading", "writing"]
+    assert all("_monotonic" not in item for item in history)
+
+
+def test_camera_context_hint_uses_recent_typing_and_screen_events(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    cfg["context_kernel"] = {
+        "enabled": True,
+        "storage_dir": "_Agent/Context",
+        "collectors": {"camera": {"enabled": False}},
+        "encoder": {"llm_enabled": False},
+    }
+    context_cfg = context_config_from_mapping(cfg, base_dir=tmp_path)
+    context_cfg.current_context_path.parent.mkdir(parents=True, exist_ok=True)
+    context_cfg.current_context_path.write_text(
+        json.dumps(
+            {
+                "active_project": "secondbrain",
+                "active_area": "context-kernel",
+                "active_task": "camera monitor context fusion",
+                "activity_type": "coding",
+                "confidence": 0.87,
+                "importance_score": 0.76,
+                "encoder": "rule_based",
+                "evidence_sources": ["active_window", "typing_context"],
+                "summary": "Context Kernel is refining camera monitor integration.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_events(
+        context_cfg,
+        [
+            ActivityEvent(
+                now_iso(),
+                "screen_text",
+                "visible_text",
+                {"visible_text_summary": "camera monitor integration document"},
+            ),
+            ActivityEvent(
+                now_iso(),
+                "input",
+                "activity_sample",
+                {"typing_summary": "사용자가 카메라 행동 인식 context fusion을 구현 중"},
+            ),
+        ],
+    )
+
+    hint = _camera_context_hint(context_cfg)
+
+    assert hint.typing_summary == "사용자가 카메라 행동 인식 context fusion을 구현 중"
+    assert hint.screen_text_summary == "camera monitor integration document"
+    assert hint.active_project == "secondbrain"
+    assert hint.active_area == "context-kernel"
+    assert hint.active_task
+    assert hint.current_activity_type in {"coding", "writing"}
+    assert hint.current_context_confidence >= 0.5
+    assert hint.current_context_importance > 0
+    assert hint.current_context_encoder == "rule_based"
+    assert "typing_context" in hint.current_evidence_sources
+    payload = _camera_context_hint_payload(hint)
+    assert payload["context_judgement"] == {
+        "activity_type": hint.current_activity_type,
+        "active_project": "secondbrain",
+        "active_area": "context-kernel",
+        "active_task": hint.active_task,
+        "confidence": hint.current_context_confidence,
+        "importance_score": hint.current_context_importance,
+        "encoder": "rule_based",
+        "evidence_sources": hint.current_evidence_sources,
+        "summary": hint.current_context_summary,
+    }
+
+
+def test_camera_context_hint_uses_remote_llm_fast_draft_when_available(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    cfg["context_kernel"] = {
+        "enabled": True,
+        "storage_dir": "_Agent/Context",
+        "collectors": {"camera": {"enabled": False}},
+        "encoder": {"llm_enabled": True},
+    }
+    context_cfg = context_config_from_mapping(cfg, base_dir=tmp_path)
+    write_events(
+        context_cfg,
+        [
+            ActivityEvent(
+                now_iso(),
+                "desktop",
+                "active_window",
+                {"app": "Code", "title": "context kernel fusion"},
+            ),
+            ActivityEvent(
+                now_iso(),
+                "input",
+                "activity_sample",
+                {"typing_summary": "VLM 최종 판단에 넘길 fast draft를 remote LLM으로 보강"},
+            ),
+        ],
+    )
+
+    class FakeProvider:
+        def complete(self, prompt):
+            assert "Masked evidence bundle" in prompt
+            return json.dumps(
+                {
+                    "activity_type": "debugging",
+                    "active_project": "secondbrain",
+                    "active_area": "context-kernel",
+                    "active_task": "remote LLM fast draft",
+                    "confidence": 0.9,
+                    "summary": "Remote LLM refined the fast context draft.",
+                }
+            )
+
+    hint = _camera_context_hint(context_cfg, provider=FakeProvider())
+
+    assert hint.current_context_encoder == "llm"
+    assert hint.current_activity_type == "debugging"
+    assert hint.active_project == "secondbrain"
+    assert hint.active_task == "remote LLM fast draft"
+
+
+def test_camera_classify_once_uses_configured_remote_llm_and_writes_event(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    cfg["llm"] = {
+        "provider": "openai_compatible",
+        "base_url": "http://127.0.0.1:11435/v1",
+        "model": "mistral-small3.2:24b",
+        "temperature": 0.2,
+        "timeout_seconds": 120,
+        "max_output_tokens": 512,
+    }
+    cfg["context_kernel"] = {
+        "enabled": True,
+        "storage_dir": "_Agent/Context",
+        "collectors": {"camera": {"enabled": False}},
+        "encoder": {"llm_enabled": False},
+    }
+    config_path = _write_config(tmp_path, cfg)
+    image_path = tmp_path / "frame.jpg"
+    image_path.write_bytes(b"fake-jpeg")
+
+    class FakeVisionProvider:
+        provider_name = "openai_compatible_vision"
+        model = "mistral-small3.2:24b"
+
+        def classify_activity(self, image, prompt):
+            assert image.data_base64
+            assert "Do not identify the person" in prompt
+            assert "Fast Context Kernel draft" in prompt
+            assert "final_context" in prompt
+            assert "current_activity_type:" in prompt
+            assert "active_project:" in prompt
+            return json.dumps(
+                {
+                    "final_context": {
+                        "activity_type": "reading",
+                        "active_project": "secondbrain",
+                        "active_area": "context-kernel",
+                        "active_task": "reading camera context output",
+                        "confidence": 0.89,
+                        "summary": "User is reading while checking the current context.",
+                        "evidence_sources": ["fast_context_draft", "camera_image"],
+                    },
+                    "activity": {
+                        "primary_label": "reading",
+                        "confidence": 0.81,
+                        "visibility": "person_visible",
+                    },
+                    "evidence": {"non_sensitive_summary": "User appears to be reading."},
+                    "safety": {"should_use_for_context": True},
+                }
+            )
+
+    with patch(
+        "secondbrain_agent.cli._build_camera_vlm_provider_from_llm_config",
+        return_value=FakeVisionProvider(),
+    ):
+        result = CliRunner().invoke(
+            main,
+            ["--config", str(config_path), "camera-classify-once", "--image", str(image_path)],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert '"primary_label": "reading"' in result.output
+    assert '"context_hint"' not in result.output
+    events_path = Path(cfg["obsidian"]["vault_path"]) / "_Agent/Context/activity_events.jsonl"
+    events = events_path.read_text(encoding="utf-8")
+    assert '"event_type": "activity_classification"' in events
+    assert '"primary_label": "reading"' in events
+    assert '"context_hint"' not in events
+    current_path = Path(cfg["obsidian"]["vault_path"]) / "_Agent/Context/current_context.json"
+    current = json.loads(current_path.read_text(encoding="utf-8"))
+    assert current["activity_type"] == "reading"
+    assert current["active_project"] == "secondbrain"
+    assert current["active_task"] == "reading camera context output"
+    assert current["vlm_final_context"]["confidence"] == 0.89
+
+
+def test_camera_monitor_command_is_exposed() -> None:
+    result = CliRunner().invoke(main, ["camera-monitor", "--help"])
+
+    assert result.exit_code == 0
+    assert "Continuously show camera frames with VLM activity overlay" in result.output
+    assert "--classify-interval" in result.output
+
+
+def test_context_run_exposes_integrated_camera_ui_option() -> None:
+    result = CliRunner().invoke(main, ["context", "run", "--help"])
+
+    assert result.exit_code == 0
+    assert "--camera-ui" in result.output
+    assert "--no-camera-ui" in result.output
+
+
+def test_rolling_typing_recomposes_split_hangul_key_sequence() -> None:
+    cfg = SimpleNamespace(input_max_excerpt_chars=2000, input_typing_buffer_seconds=60, input_attention_hold_seconds=8)
+    buffer = [
+        {
+            "monotonic": 100.0,
+            "timestamp": "2026-07-04T00:00:00+09:00",
+            "typing_key_sequence": "gks",
+            "typing_capture_method": "xinput_keycode_hangul_2beolsik",
+            "input_method": "hangul",
+            "key_events": 3,
+        },
+        {
+            "monotonic": 101.0,
+            "timestamp": "2026-07-04T00:00:01+09:00",
+            "typing_key_sequence": "rmf",
+            "typing_capture_method": "xinput_keycode_hangul_2beolsik",
+            "input_method": "hangul",
+            "key_events": 3,
+        },
+    ]
+
+    event = _rolling_typing_event(buffer, cfg)
+
+    assert event is not None
+    assert event["typing_excerpt"] == "한글"
+    assert event["typing_summary"] == "한글"
+
+
+def test_rolling_typing_preserves_english_between_hangul_toggles() -> None:
+    cfg = SimpleNamespace(input_max_excerpt_chars=2000, input_typing_buffer_seconds=60, input_attention_hold_seconds=8)
+    buffer = [
+        {
+            "monotonic": 100.0,
+            "timestamp": "2026-07-04T00:00:00+09:00",
+            "typing_key_sequence": f"gksrmf {HANGUL_MODE_TOGGLE}secondbrain",
+            "typing_capture_method": "xinput_keycode_hangul_2beolsik",
+            "input_method": "hangul",
+            "key_events": 18,
+        },
+        {
+            "monotonic": 101.0,
+            "timestamp": "2026-07-04T00:00:01+09:00",
+            "typing_key_sequence": f"{HANGUL_MODE_TOGGLE} dlqfur",
+            "typing_capture_method": "xinput_keycode_hangul_2beolsik",
+            "input_method": "hangul",
+            "key_events": 7,
+        },
+    ]
+
+    event = _rolling_typing_event(buffer, cfg)
+
+    assert event is not None
+    assert event["typing_excerpt"] == "한글 secondbrain 입력"
+
+
+def test_rolling_typing_prefers_atspi_text_over_xinput_sequence() -> None:
+    cfg = SimpleNamespace(input_max_excerpt_chars=2000, input_typing_buffer_seconds=60, input_attention_hold_seconds=8)
+    buffer = [
+        {
+            "monotonic": 100.0,
+            "timestamp": "2026-07-04T00:00:00+09:00",
+            "excerpt": "한글 secondbrain 입력",
+            "typing_key_sequence": "",
+            "typing_capture_method": "atspi_focused_text_over_xinput",
+            "input_method": "hangul",
+            "key_events": 15,
+        },
+    ]
+
+    event = _rolling_typing_event(buffer, cfg)
+
+    assert event is not None
+    assert event["typing_excerpt"] == "한글 secondbrain 입력"
+
+
+def test_typing_block_keeps_multiple_bursts_in_same_context() -> None:
+    cfg = SimpleNamespace(
+        input_max_excerpt_chars=2000,
+        input_typing_buffer_seconds=60,
+        input_attention_hold_seconds=8,
+        input_typing_burst_quiet_seconds=2,
+        input_typing_block_quiet_seconds=25,
+        input_typing_block_max_seconds=300,
+        input_typing_block_max_chars=4000,
+        input_typing_tail_chars=1500,
+        input_typing_episode_summary_enabled=True,
+        input_close_block_on_window_change=True,
+        input_close_block_on_submit_like_action=True,
+    )
+    state: dict = {}
+    buffer = [
+        {
+            "monotonic": 100.0,
+            "timestamp": "2026-07-04T00:00:00+09:00",
+            "excerpt": "first sentence",
+            "typing_capture_method": "atspi_focused_text",
+            "key_events": 5,
+            "window_signature": "code|1|file",
+        },
+        {
+            "monotonic": 103.0,
+            "timestamp": "2026-07-04T00:00:03+09:00",
+            "excerpt": "first sentence second thought",
+            "typing_capture_method": "atspi_focused_text",
+            "key_events": 6,
+            "window_signature": "code|1|file",
+        },
+    ]
+
+    event = _update_typing_blocks(state, buffer, [], cfg)
+
+    assert event is not None
+    assert event["typing_block_status"] == "active"
+    assert event["typing_burst_count"] == 2
+    assert event["typing_excerpt"] == "first sentence second thought"
+
+
+def test_typing_block_closes_and_restarts_on_window_change() -> None:
+    cfg = SimpleNamespace(
+        input_max_excerpt_chars=2000,
+        input_typing_buffer_seconds=60,
+        input_attention_hold_seconds=8,
+        input_typing_burst_quiet_seconds=2,
+        input_typing_block_quiet_seconds=25,
+        input_typing_block_max_seconds=300,
+        input_typing_block_max_chars=4000,
+        input_typing_tail_chars=1500,
+        input_typing_episode_summary_enabled=True,
+        input_close_block_on_window_change=True,
+        input_close_block_on_submit_like_action=True,
+    )
+    state: dict = {}
+    first_buffer = [
+        {
+            "monotonic": 100.0,
+            "timestamp": "2026-07-04T00:00:00+09:00",
+            "excerpt": "editing code",
+            "typing_capture_method": "atspi_focused_text",
+            "key_events": 5,
+            "window_signature": "code|1|file",
+        }
+    ]
+    second_buffer = [
+        *first_buffer,
+        {
+            "monotonic": 101.0,
+            "timestamp": "2026-07-04T00:00:01+09:00",
+            "excerpt": "browser search",
+            "typing_capture_method": "atspi_focused_text",
+            "key_events": 5,
+            "window_signature": "browser|2|search",
+        },
+    ]
+
+    first_event = _update_typing_blocks(state, first_buffer, [], cfg)
+    second_event = _update_typing_blocks(state, second_buffer, [], cfg)
+
+    assert first_event is not None
+    assert second_event is not None
+    assert first_event["typing_block_id"] != second_event["typing_block_id"]
+    assert second_event["typing_excerpt"] == "browser search"
+    assert "editing code" in state["typing_episode_summary"]
+
+
+def test_context_realtime_sample_uses_keyboard_attention_window_for_typing() -> None:
+    cfg = SimpleNamespace(
+        run_signal_sample_seconds=0.2,
+        run_interval_seconds=1.0,
+        input_sample_seconds=2.5,
+        input_collect_typing_context=True,
+    )
+
+    assert _context_realtime_sample_seconds(cfg) == 2.5
 
 
 def _make_config(tmp_path: Path) -> dict:

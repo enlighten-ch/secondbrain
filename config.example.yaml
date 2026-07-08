@@ -151,6 +151,303 @@ secondbrain:
     write_report: true
     report_dir: "_Agent/logs"
 
+context_kernel:
+  enabled: true
+  # One-command stop: `secondbrain-agent context off`
+  # Restart: `secondbrain-agent context on`
+  collection_profile: "balanced"  # minimal | balanced | full_context | lifelog
+  storage_dir: "_Agent/Context"
+  retention_days: 14
+  memory_policy:
+    raw_event_buffer:
+      path: "raw_event_buffer.jsonl"
+      retention_minutes: 60
+      debug_mode: false
+      debug_retention_minutes: 1440
+      # MVP uses restricted local file permissions. Add real encryption before
+      # storing raw text/screenshot/clipboard content.
+      restricted_permissions: true
+    activity_event:
+      path: "activity_events.jsonl"
+      retention_days: 7
+      strip_sensitive_fields: true
+    context_episode:
+      path: "context_episodes.jsonl"
+      retention_days: 3650
+      min_importance: 0.35
+    daily_synthesis:
+      enabled: true
+      dir: "daily_synthesis"
+      retention_days: 3650
+    permanent_memory:
+      candidate_enabled: true
+      candidate_path: "permanent_memory_candidates.jsonl"
+      min_confidence: 0.92
+      require_explicit_approval_below_confidence: true
+  collectors:
+    activitywatch:
+      enabled: true
+      base_url: "http://127.0.0.1:5600"
+    browser:
+      enabled: false
+      collect_domain: true
+      collect_title: true
+      collect_query: true
+      # If fetch_page_source is true, the current full URL is needed as the
+      # fetch seed even when broad full-URL logging is otherwise disabled.
+      collect_full_url: false
+      collect_page_content: false
+      collect_visible_text: false
+      # If ActivityWatch/browser watcher provides the current URL, fetch that
+      # page source and use visible HTML text as context evidence.
+      fetch_page_source: false
+      fetch_timeout_seconds: 3
+      fetch_max_chars: 6000
+      # Active-context crawling: follow a few same-domain links from the current
+      # page only. This is not a broad web crawler.
+      crawl_same_domain: false
+      crawl_max_links: 2
+      visible_text_max_chars: 4000
+      collect_selected_text: "explicit_only"
+    terminal:
+      enabled: false
+      collect_command: true
+      collect_stderr_snippet: true
+      max_error_lines: 5
+    screen_text:
+      enabled: false
+      preferred_collectors:
+        - "app_specific"
+        - "accessibility"
+        - "ocr"
+      ocr_enabled: false
+      interval_seconds: 1
+      max_excerpt_chars: 4000
+      store_screenshot: false
+      raw_image_buffer_seconds: 0
+    keyboard:
+      enabled: true
+      # Raw keys are not stored by default. The MVP logs activity counts only.
+      collect_raw_keys: false
+      collect_typing_context: false
+      # When true, use AT-SPI/gdbus focused text as a fallback for IME-composed
+      # text such as Korean. xinput alone cannot reconstruct Hangul output.
+      collect_accessibility_text: true
+      accessibility_max_nodes: 400
+      typing_buffer_seconds: 60
+      typing_summary_interval_seconds: 5
+      # In context run, keep one xinput listener alive and read delta snapshots
+      # from it. This avoids losing keystrokes between fixed sampling cycles.
+      continuous_collector: true
+      # Typing memory hierarchy:
+      # - burst: short continuous input chunk.
+      # - block: current writing/thinking unit used as context evidence.
+      # - episode summary: compact memory of closed blocks in the current run.
+      typing_burst_quiet_seconds: 2
+      typing_block_quiet_seconds: 25
+      typing_block_max_seconds: 300
+      typing_block_max_chars: 4000
+      typing_tail_chars: 1500
+      typing_episode_summary_enabled: true
+      typing_episode_summary_interval_seconds: 60
+      # Recent typing should be able to change the inferred activity quickly.
+      # Within this window, typing-derived activity beats stale window/camera context.
+      typing_activity_update_seconds: 30
+      # A window change likely indicates task/context transition. It closes the
+      # current typing block and starts a new block/burst with the next input.
+      close_block_on_window_change: true
+      close_block_on_submit_like_action: true
+      # Working-memory style sampling: once typing starts, keep collecting
+      # until the input stream is quiet instead of cutting at a fixed boundary.
+      attention_sampling: true
+      attention_quiet_seconds: 0.7
+      attention_max_seconds: 3
+      # When typing is detected, update typing context first and defer expensive
+      # context collectors such as browser source/OCR for that cycle.
+      prioritize_typing: true
+      skip_context_collectors_when_typing: true
+      store_raw_typing: false
+      max_excerpt_chars: 2000
+      sample_seconds: 2
+      # Keep the current interaction context alive for this many seconds after
+      # the latest keyboard or mouse signal. This prevents continuous work from
+      # being split only because the sampling cycle ended.
+      attention_hold_seconds: 8
+    mouse:
+      enabled: true
+      sample_seconds: 2
+    camera:
+      enabled: true
+      # MVP records device presence/busy status only.
+      store_image: false
+      store_ocr_summary: false
+      # Integrated context/camera workflow. When enabled, one command:
+      #   secondbrain-agent context run
+      # starts Context Kernel, camera frame capture, fast draft generation,
+      # VLM final_context fusion, and the local browser UI.
+      fusion:
+        enabled: false
+        ui_enabled: true
+        host: "127.0.0.1"
+        port: 8791
+        device: "/dev/video0"
+        frame_interval_seconds: 1.0
+        classify_interval_seconds: 5.0
+        write_events: true
+    clipboard:
+      enabled: false
+      collect_content: false
+      collect_hash_only: true
+  privacy:
+    credential_masking_always_on: true
+    pause_on_start: false
+    excluded_apps:
+      - "Signal"
+      - "KakaoTalk"
+      - "1Password"
+    excluded_domains:
+      - "bank"
+      - "hospital"
+      - "government"
+    excluded_paths:
+      - "~/.ssh"
+      - "~/.config"
+      - "**/.env"
+      - "**/secrets/**"
+    mask_patterns:
+      - "OPENAI_API_KEY=.*"
+      - "ANTHROPIC_API_KEY=.*"
+      - "REMOTE_LLM_API_KEY=.*"
+      - "Authorization: Bearer .*"
+  encoder:
+    interval_seconds: 60
+    recent_window_minutes: 30
+    min_confidence_for_recall: 0.65
+    llm_enabled: false
+    provider: "remote"
+  kg_context:
+    enabled: true
+    min_score: 0.18
+    # Avoid accepting KG matches from window title alone. Prefer page/document
+    # body, typing, or active file evidence.
+    require_content_evidence: true
+  runtime:
+    # `secondbrain-agent context run` continuously updates current_context.json.
+    # It keeps short raw buffers and only promotes memory when event boundaries
+    # are detected from prediction error or max segment duration.
+    interval_seconds: 1
+    output_interval_seconds: 0.5
+    # Terminal live output:
+    # - output_mode: "single_line" keeps one updating row.
+    # - output_mode: "multiline" prints an inspectable block every interval.
+    # - output_detail: compact | standard | detailed | debug
+    output_mode: "single_line"
+    output_detail: "standard"
+    output_sections:
+      - "identity"
+      - "signals"
+      - "evidence"
+      - "kg"
+      - "reasoning"
+      - "boundary"
+    output_max_width: 220
+    # This should be long enough to catch keyboard events. 0.2s is responsive
+    # but easy to miss typing; 0.8s is a better default when typing context is on.
+    signal_sample_seconds: 0.8
+    print_interval_seconds: 30
+    segment_min_seconds: 60
+    segment_max_minutes: 30
+  profiles:
+    minimal:
+      retention_days: 7
+      collect_full_url: false
+      collect_page_content: false
+      collect_clipboard: false
+      collect_screenshot: false
+      llm_enabled: false
+    balanced:
+      retention_days: 14
+      collect_full_url: false
+      collect_page_content: false
+      collect_clipboard: false
+      collect_screenshot: false
+      llm_enabled: false
+    full_context:
+      retention_days: 90
+      collect_full_url: true
+      collect_page_content: false
+      collect_visible_text: true
+      collect_selected_text: "explicit_only"
+      collect_terminal_stderr: true
+      collect_typing_context: true
+      collect_clipboard: false
+      collect_screenshot: "ocr_summary_only"
+      llm_enabled: true
+    lifelog:
+      retention_days: 365
+      collect_full_url: true
+      collect_page_content: "summary_only"
+      collect_visible_text: true
+      collect_selected_text: true
+      collect_terminal_stderr: true
+      collect_typing_context: true
+      collect_clipboard: "metadata_only"
+      collect_screenshot: "summary_only"
+      llm_enabled: true
+  attention_gate:
+    enabled: true
+    suppress_when_afk: true
+    suppress_during_focus: true
+    min_relevance: 0.7
+
+camera_activity:
+  # Image-based activity classification is opt-in. The Context Kernel consumes
+  # only compact activity events; raw camera images should not be written to
+  # long-lived event files.
+  # `secondbrain-agent camera-classify-once` and `secondbrain-agent camera-monitor`
+  # currently reuse the top-level `llm` provider/base_url/model so the existing
+  # remote Mistral endpoint can receive the image directly. The provider blocks
+  # below are kept for a future dedicated camera activity server.
+  enabled: false
+  provider: "ollama"  # claude | ollama | openai_compatible_vision
+  labels:
+    version: "2026-07-04-v1"
+    min_confidence: 0.55
+  privacy:
+    send_when_afk: false
+    suppress_multiple_people: true
+    suppress_sensitive_scene: true
+    allow_identity_inference: false
+    allow_emotion_inference: false
+  server:
+    enabled: false
+    host: "127.0.0.1"
+    port: 8790
+    auth_token_env: "SECONDBRAIN_CAMERA_SERVER_TOKEN"
+    result_cache_path: "_Agent/Context/camera_activity_cache.jsonl"
+    result_cache_ttl_hours: 24
+    store_raw_images: false
+    debug_raw_image_ttl_seconds: 0
+  claude:
+    api_key_env: "ANTHROPIC_API_KEY"
+    model: "configured-claude-vision-model"
+    timeout_seconds: 60
+    max_output_tokens: 1024
+  ollama:
+    # Run locally with:
+    #   ollama serve
+    #   ollama pull llava:7b
+    base_url: "http://127.0.0.1:11434"
+    model: "llava:7b"
+    timeout_seconds: 120
+    max_output_tokens: 512
+  openai_compatible_vision:
+    base_url: "http://127.0.0.1:8000/v1"
+    api_key_env: "CAMERA_VLM_API_KEY"
+    model: "configured-vlm"
+    timeout_seconds: 120
+    max_output_tokens: 512
+
 llm:
   # Provider protocol:
   # - "openai_compatible": any server exposing an OpenAI-compatible

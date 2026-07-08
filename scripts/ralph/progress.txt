@@ -805,3 +805,205 @@ Started: Sun May 31 10:44:01 PM KST 2026
 - **Learnings for future iterations:**
   - Linker design should treat existing Project/Area classification as structural context and focus on note-to-note semantic edges
 ---
+
+## 2026-07-04 - S049
+- Added modular camera image activity classification:
+  - New `secondbrain_agent.camera_activity` module owns Vision Language Model contracts, prompt construction, response parsing, label validation, and Claude/Ollama provider adapters
+  - Context Kernel consumes compact `camera.activity_classification` events through `camera_context_signal(...)` instead of knowing provider-specific image request details
+  - Long-lived activity events strip raw image/base64/path fields from camera payloads before persistence
+  - Rule-based context inference now uses camera activity evidence for activity type, confidence, summary, evidence sources, and LLM context payloads
+  - Terminal context output now shows camera activity label, confidence, summary, and camera device/busy status in pull/live views
+- Added design and configuration documentation:
+  - `docs/camera-activity-classification-remote-server-plan.md` clarifies that VLM means Vision Language Model, not the vLLM serving engine
+  - Documented Ollama Vision Language Model setup with `ollama serve`, `ollama pull llava:7b`, and SSH tunnel usage
+  - Added opt-in `camera_activity` example config with Claude, Ollama, and OpenAI-compatible vision sections
+- Added regression coverage:
+  - Camera activity parser validates labels, clamps confidence, rejects sensitive scenes, and works with a fake VLM provider
+  - Context Kernel uses camera activity events without persisting raw image fields
+  - CLI terminal context lines include camera activity evidence when present
+- Tests run: `pytest` - 710 passed
+- **Learnings for future iterations:**
+  - Image capture, VLM inference, and context encoding should remain separate modules; Context Kernel should consume only validated compact activity events
+---
+
+## 2026-07-04 - S050
+- Completed current-remote-LLM camera activity execution path:
+  - Added `OpenAICompatibleVisionProvider` that sends image input to the existing `llm.base_url` using OpenAI-compatible chat-completions `image_url` data URI content
+  - Added `secondbrain-agent camera-classify-once`
+    - Uses the existing top-level `llm` provider/base_url/model, so the configured remote Mistral endpoint is reused
+    - Accepts `--image /path/to/frame.jpg`
+    - Captures one frame with `fswebcam` when `--image` is omitted
+    - Writes a compact `camera.activity_classification` event and refreshes `current_context.json` by default
+    - Supports `--no-write`, `--no-update-context`, `--device`, and `--keep-capture`
+  - Updated camera activity design docs to make remote Mistral via current `llm` config the default execution path
+  - Clarified that Ollama is now an alternate `llm.provider` configuration, not a separate required camera pipeline
+- Added regression coverage:
+  - OpenAI-compatible vision provider sends `data:image/...;base64,...` through `image_url`
+  - CLI uses a fake configured remote vision provider, writes the camera event, and updates Context Kernel state
+- Tests run: `pytest` - 712 passed
+- **Learnings for future iterations:**
+  - Camera activity execution should reuse the same remote LLM configuration as the rest of Secondbrain when the model is vision-capable; separate camera provider config is only needed for dedicated serving topologies
+---
+
+## 2026-07-04 - S051
+- Added continuous camera activity monitor and visualization:
+  - New `secondbrain_agent.camera_monitor` module provides local monitor state, `/state.json` serialization, and a browser UI renderer
+  - Added `secondbrain-agent camera-monitor`
+    - Captures frames continuously with `fswebcam`
+    - Serves a local UI at `http://127.0.0.1:8791`
+    - Exposes `/frame.jpg` for the latest frame and `/state.json` for the latest Vision Language Model result
+    - Shows the latest frame full-screen with a bottom overlay containing primary label, confidence, summary, frame count, classification count, and errors
+    - Reuses the configured top-level remote Mistral/OpenAI-compatible `llm` provider for image classification
+    - Writes compact camera activity events and refreshes `current_context.json` unless `--no-write` is passed
+  - Updated camera activity development docs and config comments with monitor usage
+- Added regression coverage:
+  - Camera monitor HTML contains frame/state refresh behavior
+  - Camera monitor state JSON reports latest result
+  - CLI exposes `camera-monitor` with classification interval controls
+- Tests run: `pytest` - 718 passed
+- **Learnings for future iterations:**
+  - A local HTML monitor is enough for MVP visualization and avoids adding a separate frontend build while keeping raw camera frames in a short runtime buffer
+---
+
+## 2026-07-04 - S052
+- Added temporal VLM context for camera activity:
+  - Camera activity prompts now include previous VLM results as temporal context while treating the latest frame as primary evidence
+  - `camera-monitor` keeps recent VLM results in memory and sends label/confidence/summary history with each new classification
+  - Context window adapts to recent confidence:
+    - no prior result: 0s
+    - confidence >= 0.65: 30s
+    - 0.45 <= confidence < 0.65: 90s
+    - confidence < 0.45: 180s
+  - Camera activity event payloads include `context_window_seconds` and `previous_result_count`
+  - Monitor overlay and Context Kernel terminal output show the image-analysis context window and previous result count
+  - Context realtime runner now merges recent persisted `camera.activity_classification` events, so camera monitor analysis is fused into live context output
+  - Updated camera activity development docs with temporal context behavior
+- Added regression coverage:
+  - Prompt includes previous VLM results and adaptive context window
+  - Confidence-based context window expansion is tested
+  - Terminal camera activity output includes context window and previous result count
+- Tests run: `pytest` - 719 passed
+- **Learnings for future iterations:**
+  - Temporal VLM context can improve stability without sending every raw frame; history text is cheaper and keeps Context Kernel decoupled from image transport
+---
+
+## 2026-07-04 - S053
+- Completed bidirectional camera monitor / Context Kernel fusion:
+  - Documented the communication contract:
+    - camera monitor -> Context Kernel through compact `activity_events.jsonl` camera activity events
+    - Context Kernel -> camera monitor through recent active window, typing summary, screen text summary, current context summary, and previous VLM result hints
+  - Camera VLM prompt now includes:
+    - active app and window title
+    - latest typing summary
+    - latest screen text summary
+    - current context summary
+    - adaptive previous VLM result history
+  - `camera-monitor` continues writing compact camera analysis events, and Context Kernel realtime cycles merge recent persisted camera analysis events into terminal/live context output
+  - Updated camera activity development docs with the storage-based communication contract
+- Added regression coverage:
+  - Camera prompt includes typing/screen/current context hints
+  - Camera context hint reads recent typing and screen events
+- Tests run: `pytest` - 723 passed
+- **Learnings for future iterations:**
+  - File-backed compact event exchange is enough for the MVP; add socket/SSE only if latency or multi-process coordination becomes a bottleneck
+---
+
+## 2026-07-04 - S054
+- Added Context Kernel hint visibility to camera monitor:
+  - Camera monitor state now stores the latest Context Kernel hint sent to the VLM
+  - Browser overlay displays active app/window, typing summary, screen text summary, and current context summary below the image analysis result
+  - Camera classification payloads now include a compact `context_hint` block for traceability
+  - Development docs explain that the UI shows the Context Kernel hint used for the latest VLM request
+- Added regression coverage:
+  - Monitor HTML exposes the hint UI
+  - Monitor state JSON includes `last_context_hint`
+  - CLI output includes `context_hint`
+- Tests run: `pytest` - 723 passed
+- **Learnings for future iterations:**
+  - Showing the exact context hint in the monitor is useful for debugging whether VLM misclassification came from the image or from stale desktop/typing context
+---
+
+## 2026-07-04 - S055
+- Fixed camera monitor frame/update and context hint regressions:
+  - Decoupled continuous frame capture from blocking VLM classification so `/frame.jpg` keeps updating while the remote model is running
+  - Changed adaptive VLM history from long low-confidence windows to conservative reset/short windows:
+    - no previous result: 0s
+    - confidence >= 0.65: 30s
+    - 0.45 <= confidence < 0.65: 15s
+    - confidence < 0.45: 0s
+  - Excluded `unknown` and confidence < 0.45 previous VLM results from prompt history and capped retained prompt history to three usable results
+  - Passed Context Kernel `active_project`, `active_area`, and `active_task` into camera VLM prompts, camera payload `context_hint`, and the camera monitor UI overlay
+  - Updated camera activity development docs to match the non-blocking monitor loop and conservative history policy
+- Added regression coverage:
+  - Low-confidence camera history resets instead of expanding
+  - Low-confidence and unknown history entries are omitted from VLM prompt context
+  - Context Kernel project/area/task are injected into camera hints
+  - Camera monitor UI/state exposes project/area/task hints
+- Tests run:
+  - `pytest tests/test_camera_activity.py tests/test_camera_monitor.py tests/test_cli.py -q` - 89 passed
+  - `pytest` - 727 passed
+- **Learnings for future iterations:**
+  - Low-confidence visual labels should not be treated as evidence to preserve longer; they are often exactly the stale anchor that causes repeated wrong classifications
+---
+
+## 2026-07-04 - S056
+- Made Context Kernel judgement explicit in camera monitor:
+  - Added `context_judgement` to camera `context_hint` payload as the stable nested contract for Context Kernel output
+  - Included activity/project/area/task/confidence/importance/encoder/evidence/summary in the judgement object
+  - Camera monitor UI now has a dedicated `Context Kernel Judgement` overlay section separate from VLM result and raw injected context
+  - Camera monitor terminal log now prints `context_kernel=...` instead of ambiguous `injected_context=...`
+  - Camera VLM prompt now includes current context importance and encoder alongside activity/confidence/evidence
+  - Development docs now document the `context_judgement` contract and UI display behavior
+- Added regression coverage:
+  - Prompt includes context importance and encoder
+  - Monitor HTML exposes the judgement section and nested judgement payload
+  - Monitor state JSON preserves nested `context_judgement`
+  - CLI context hint reads Context Kernel importance and encoder
+- Tests run:
+  - `pytest tests/test_camera_activity.py tests/test_camera_monitor.py tests/test_cli.py -q` - 90 passed
+  - `pytest` - 730 passed
+- **Learnings for future iterations:**
+  - The camera UI should distinguish VLM judgement from Context Kernel judgement explicitly; otherwise it is hard to tell whether errors come from visual inference or context fusion
+---
+
+## 2026-07-04 - S057
+- Made camera monitor Context Kernel judgement unmistakable in the UI:
+  - Camera monitor now writes the latest Context Kernel judgement into UI state at startup and immediately before each VLM request, so it is visible even while the remote VLM is slow or failing
+  - Moved Context Kernel judgement from the bottom overlay into a fixed top-right panel
+  - The panel now shows explicit rows for activity, project, area, task, confidence, importance, encoder, evidence, and summary
+  - Kept `Injected Context` as raw JSON for debugging, but made it secondary to the judgement panel
+  - `_classify_camera_frame` can reuse a precomputed context hint, preventing mismatch between the UI-displayed judgement and the hint sent to the VLM
+  - Preserved Context Kernel activity inference by preferring active developer-window `coding` over broad screen-text `planning` matches
+  - Updated development docs to state that Context Kernel judgement is displayed immediately, independent of VLM completion
+- Added regression coverage:
+  - Camera monitor HTML exposes every fixed judgement field id
+  - CLI context hint payload includes the full nested `context_judgement`
+- Tests run:
+  - `pytest tests/test_context_kernel.py::test_current_context_uses_kg_for_project_area_task -q` - 1 passed
+  - `pytest tests/test_camera_activity.py tests/test_camera_monitor.py tests/test_cli.py -q` - 90 passed
+  - `pytest` - 730 passed
+- **Learnings for future iterations:**
+  - Context Kernel judgement must be rendered as first-class UI state, not as a side effect of successful VLM classification
+---
+
+## 2026-07-04 - S058
+- Decoupled VLM visual classification from Context Kernel semantic judgement:
+  - Removed Context Kernel semantic judgement, project/area/task, active window, typing summary, and screen text summary from the VLM prompt
+  - VLM now receives only the latest frame plus usable previous VLM results, so Context Kernel and camera analysis no longer feed semantic labels back into each other
+  - Kept Context Kernel judgement in camera monitor UI state only, preserving the fixed judgement panel without biasing the image classifier
+  - Moved Context Kernel hint collection to a separate monitor thread so the VLM classification loop does not wait for Context Kernel judgement collection
+  - Added VLM-specific `classified_at` timestamps and `last_result_updated_at` state so the UI can show whether the VLM result is fresh or stale
+  - Camera monitor overlay now says `vlm updated just now/15s ago/3m ago` or `no VLM result yet` instead of relying on frame/context state `updated_at`
+  - Context Kernel hint update time is shown separately from VLM result age
+  - Updated development docs to document visual-only VLM prompts and stale-result UI behavior
+- Added regression coverage:
+  - Camera VLM prompt explicitly marks Context Kernel semantics/window/typing/screen hints as intentionally not provided
+  - Prompt tests fail if project/task/activity/typing/screen summaries reappear in VLM input
+  - Monitor state JSON exposes VLM result timestamp separately from context hint timestamp
+  - Monitor HTML contains the VLM age display path
+- Tests run:
+  - `pytest tests/test_camera_activity.py tests/test_camera_monitor.py tests/test_cli.py -q` - 90 passed
+  - `pytest` - 734 passed
+- **Learnings for future iterations:**
+  - Context Kernel can display and fuse camera output, but the VLM visual classifier should not consume Context Kernel semantic labels; otherwise stale semantics can slow or bias the feedback loop
+---

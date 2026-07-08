@@ -3,21 +3,65 @@
 from __future__ import annotations
 
 import json
+import base64
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import mimetypes
 import os
+import re
+import shutil
+import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import click
 import yaml
 from dotenv import load_dotenv
 
+from secondbrain_agent.camera_activity import (
+    CameraActivityClassifier,
+    CameraActivityContext,
+    ClaudeVisionProvider,
+    ImageInput,
+    OllamaVisionProvider as CameraOllamaVisionProvider,
+    OpenAICompatibleVisionProvider,
+)
+from secondbrain_agent.camera_monitor import (
+    CameraMonitorState,
+    monitor_state_json,
+    render_camera_monitor_html,
+)
 from secondbrain_agent.event_bus import EventBusConfig, EvaluationEventBus
 from secondbrain_agent.action_extractor import ActionItemExtractor
 from secondbrain_agent.browser_service import BrowserActionService, BrowserServiceConfig
 from secondbrain_agent.classifier import Classifier
+from secondbrain_agent.context_kernel import (
+    XInputWorkingMemory,
+    collect_snapshot as collect_context_snapshot,
+    compose_keyboard_sequence,
+    config_from_mapping as context_kernel_config_from_mapping,
+    context_segment_signature,
+    dump_yaml as dump_context_yaml,
+    encode_current_context,
+    infer_current_context,
+    logging_allowed as context_logging_allowed,
+    persist_context_segment,
+    read_current_context,
+    read_events as read_context_events,
+    read_state as read_context_state,
+    set_logging_enabled as set_context_logging_enabled,
+    should_close_segment,
+    start_context_segment,
+    summarize_typing_text,
+    update_runtime_state as update_context_runtime_state,
+    update_context_segment,
+    write_raw_event_buffer as write_context_raw_buffer,
+    write_events as write_context_events,
+)
 from secondbrain_agent.gmail_export import (
     FetchResult,
     config_from_mapping as gmail_export_config_from_mapping,
@@ -336,6 +380,42 @@ def _build_anthropic_provider(cfg: dict) -> LLMProvider:
             "max_output_tokens",
             "classification.escalation",
         ),
+    )
+
+
+def _build_camera_vlm_provider_from_llm_config(cfg: dict):
+    """Build image-capable provider from the existing llm config.
+
+    The user's remote Mistral setup is OpenAI-compatible, so image input is sent
+    through the same base_url/model with multimodal chat-completions content.
+    """
+    llm_cfg = _llm_config(cfg)
+    provider_name = str(_required(llm_cfg, "provider", "llm")).lower()
+    max_output_tokens = _llm_max_output_tokens(llm_cfg)
+    if provider_name in ("remote", "openai-compatible", "openai_compatible"):
+        api_key = (
+            os.environ.get("REMOTE_LLM_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or None
+        )
+        return OpenAICompatibleVisionProvider(
+            model=str(_required(llm_cfg, "model", "llm")),
+            base_url=str(_required(llm_cfg, "base_url", "llm")),
+            api_key=api_key,
+            temperature=_required_float(llm_cfg, "temperature", "llm"),
+            timeout_seconds=_required_int(llm_cfg, "timeout_seconds", "llm"),
+            max_output_tokens=max_output_tokens,
+        )
+    if provider_name == "ollama":
+        return CameraOllamaVisionProvider(
+            model=str(_required(llm_cfg, "model", "llm")),
+            base_url=str(_required(llm_cfg, "base_url", "llm")),
+            timeout_seconds=_required_int(llm_cfg, "timeout_seconds", "llm"),
+            max_output_tokens=max_output_tokens,
+        )
+    raise click.ClickException(
+        "camera-classify-once requires llm.provider to be remote/openai_compatible "
+        "or ollama with a vision-capable model."
     )
 
 
@@ -762,6 +842,186 @@ def _optional_bool(value: object, context: str) -> bool:
     raise click.ClickException(f"Invalid config value: {context} must be a boolean.")
 
 
+def _image_input_from_path(path: Path) -> ImageInput:
+    if not path.exists():
+        raise click.ClickException(f"Image file not found: {path}")
+    data = path.read_bytes()
+    if not data:
+        raise click.ClickException(f"Image file is empty: {path}")
+    media_type = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+    if media_type not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
+        raise click.ClickException(
+            f"Unsupported image media type for {path}: {media_type}. "
+            "Use JPEG, PNG, WEBP, or GIF."
+        )
+    return ImageInput(
+        media_type=media_type,
+        data_base64=base64.b64encode(data).decode("ascii"),
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
+
+
+def _capture_camera_frame(context_cfg, *, device: str, output_path: Path) -> Path:
+    if not shutil.which("fswebcam"):
+        raise click.ClickException(
+            "fswebcam is required when --image is omitted. Install it or pass --image /path/to/frame.jpg."
+        )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "fswebcam",
+        "--device",
+        device,
+        "-r",
+        "640x480",
+        "--jpeg",
+        "70",
+        str(output_path),
+    ]
+    completed = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if completed.returncode != 0:
+        raise click.ClickException(f"Camera capture failed: {completed.stderr.strip() or completed.stdout.strip()}")
+    if not output_path.exists():
+        raise click.ClickException("Camera capture did not create an image file.")
+    return output_path
+
+
+def _camera_context_hint(context_cfg, *, provider: LLMProvider | None = None) -> CameraActivityContext:
+    try:
+        snapshot_events = collect_context_snapshot(context_cfg, duration_seconds=0)
+    except Exception:  # noqa: BLE001 - hint collection must not block image classification.
+        snapshot_events = []
+    event_payloads = [event.as_dict() for event in snapshot_events]
+    recent_events = read_context_events(context_cfg, since_minutes=getattr(context_cfg, "recent_window_minutes", 30))
+    latest_recent_by_source: dict[str, dict] = {}
+    for event in reversed(recent_events):
+        source = str(event.get("source") or "")
+        if source in {"input", "screen_text", "activitywatch"} and source not in latest_recent_by_source:
+            latest_recent_by_source[source] = event
+        if {"input", "screen_text", "activitywatch"} <= set(latest_recent_by_source):
+            break
+    draft_payloads = [
+        payload
+        for payload in [*event_payloads, *latest_recent_by_source.values()]
+        if not (payload.get("source") == "camera" and payload.get("event_type") == "activity_classification")
+    ]
+    try:
+        fast_context = infer_current_context(
+            context_cfg,
+            draft_payloads,
+            provider=provider,
+            persist_current=False,
+            persist_memory=False,
+        )
+    except Exception:  # noqa: BLE001 - VLM input should still get a rule-based draft.
+        fast_context = infer_current_context(
+            context_cfg,
+            draft_payloads,
+            provider=None,
+            persist_current=False,
+            persist_memory=False,
+        )
+    previous_context = read_current_context(context_cfg) or {}
+    app = str(fast_context.get("app") or "")
+    title = str(fast_context.get("window_title") or "")
+    screen_summary = ""
+    typing_summary = ""
+    for payload in draft_payloads:
+        if payload.get("source") == "desktop" and payload.get("event_type") == "active_window":
+            app = app or str(payload.get("app") or "")
+            title = title or str(payload.get("title") or "")
+        if payload.get("source") == "screen_text" and not screen_summary:
+            screen_summary = str(payload.get("visible_text_summary") or "")
+        if payload.get("source") == "input" and not typing_summary:
+            typing_summary = str(payload.get("typing_summary") or payload.get("typing_excerpt") or "")
+    return CameraActivityContext(
+        active_app=app,
+        window_title=title,
+        active_project=_hint_label_with_previous(fast_context.get("active_project"), previous_context.get("active_project")),
+        active_area=_hint_label_with_previous(fast_context.get("active_area"), previous_context.get("active_area")),
+        active_task=_hint_label_with_previous(fast_context.get("active_task"), previous_context.get("active_task")),
+        current_activity_type=str(fast_context.get("activity_type") or ""),
+        current_context_confidence=float(fast_context.get("confidence") or 0),
+        current_context_importance=float(fast_context.get("importance_score") or 0),
+        current_context_encoder=str(fast_context.get("encoder") or "fast_rule_based"),
+        current_evidence_sources=[str(x) for x in fast_context.get("evidence_sources", []) or []],
+        typing_summary=typing_summary or str(fast_context.get("typing_summary") or ""),
+        screen_text_summary=screen_summary or str(fast_context.get("screen_text_summary") or ""),
+        current_context_summary=str(fast_context.get("summary") or fast_context.get("active_task") or ""),
+        afk=bool(fast_context.get("afk", False)),
+        collection_profile=context_cfg.collection_profile,
+    )
+
+
+def _camera_context_hint_with_history(
+    context_cfg,
+    *,
+    previous_results: list[dict],
+    context_window_seconds: int,
+    provider: LLMProvider | None = None,
+) -> CameraActivityContext:
+    base = _camera_context_hint(context_cfg, provider=provider)
+    return CameraActivityContext(
+        active_app=base.active_app,
+        window_title=base.window_title,
+        active_project=base.active_project,
+        active_area=base.active_area,
+        active_task=base.active_task,
+        current_activity_type=base.current_activity_type,
+        current_context_confidence=base.current_context_confidence,
+        current_context_importance=base.current_context_importance,
+        current_context_encoder=base.current_context_encoder,
+        current_evidence_sources=list(base.current_evidence_sources),
+        typing_summary=base.typing_summary,
+        screen_text_summary=base.screen_text_summary,
+        current_context_summary=base.current_context_summary,
+        afk=base.afk,
+        collection_profile=base.collection_profile,
+        previous_results=list(previous_results),
+        context_window_seconds=context_window_seconds,
+    )
+
+
+def _hint_label_with_previous(value: object, previous: object) -> str:
+    label = str(value or "").strip()
+    if label and label.lower() not in {"unknown", "unclassified", "none"}:
+        return label
+    fallback = str(previous or "").strip()
+    return fallback if fallback else label
+
+
+def _camera_context_hint_payload(hint: CameraActivityContext) -> dict:
+    return {
+        "active_app": hint.active_app,
+        "window_title": hint.window_title,
+        "active_project": hint.active_project,
+        "active_area": hint.active_area,
+        "active_task": hint.active_task,
+        "current_activity_type": hint.current_activity_type,
+        "current_context_confidence": hint.current_context_confidence,
+        "current_context_importance": hint.current_context_importance,
+        "current_context_encoder": hint.current_context_encoder,
+        "current_evidence_sources": list(hint.current_evidence_sources),
+        "context_judgement": {
+            "activity_type": hint.current_activity_type,
+            "active_project": hint.active_project,
+            "active_area": hint.active_area,
+            "active_task": hint.active_task,
+            "confidence": hint.current_context_confidence,
+            "importance_score": hint.current_context_importance,
+            "encoder": hint.current_context_encoder,
+            "evidence_sources": list(hint.current_evidence_sources),
+            "summary": hint.current_context_summary,
+        },
+        "typing_summary": hint.typing_summary,
+        "screen_text_summary": hint.screen_text_summary,
+        "current_context_summary": hint.current_context_summary,
+        "afk": hint.afk,
+        "collection_profile": hint.collection_profile,
+        "context_window_seconds": hint.context_window_seconds,
+        "previous_result_count": len(hint.previous_results),
+    }
+
+
 @click.group()
 @click.option(
     "--config", "config_path", default="config.yaml", show_default=True,
@@ -776,6 +1036,406 @@ def main(ctx: click.Context, config_path: str) -> None:
     ctx.ensure_object(dict)
     ctx.obj["cfg"] = cfg
     ctx.obj["config_path"] = str(resolved_config_path)
+
+
+@main.command(name="camera-classify-once")
+@click.option(
+    "--image",
+    "image_path",
+    type=click.Path(path_type=Path, exists=False),
+    default=None,
+    help="Image file to classify. If omitted, capture one frame with fswebcam.",
+)
+@click.option("--device", default="/dev/video0", show_default=True, help="Camera device used when --image is omitted.")
+@click.option("--no-write", is_flag=True, help="Print the result without writing a Context Kernel event.")
+@click.option("--no-update-context", is_flag=True, help="Do not refresh current_context.json after writing the event.")
+@click.option("--keep-capture", is_flag=True, help="Keep the temporary captured frame when --image is omitted.")
+@click.pass_context
+def camera_classify_once(
+    ctx: click.Context,
+    image_path: Path | None,
+    device: str,
+    no_write: bool,
+    no_update_context: bool,
+    keep_capture: bool,
+) -> None:
+    """Classify current camera/image activity with the configured remote vision LLM."""
+    cfg = ctx.obj["cfg"]
+    config_path = Path(ctx.obj["config_path"])
+    context_cfg = context_kernel_config_from_mapping(cfg, base_dir=config_path.parent)
+    provider = _build_camera_vlm_provider_from_llm_config(cfg)
+    draft_provider = _optional_context_provider(ctx, context_cfg)
+
+    captured_path: Path | None = None
+    if image_path is None:
+        captured_path = context_cfg.storage_dir / "camera_capture_buffer.jpg"
+        image_path = _capture_camera_frame(context_cfg, device=device, output_path=captured_path)
+    previous_results = _recent_camera_activity_history(context_cfg)
+    context_window_seconds = _adaptive_camera_context_window_seconds(previous_results)
+    history = _usable_camera_history_payloads(previous_results) if context_window_seconds else []
+    payload = _classify_camera_frame(
+        provider=provider,
+        context_cfg=context_cfg,
+        frame_path=image_path,
+        previous_results=history,
+        context_window_seconds=context_window_seconds,
+        context_hint=_camera_context_hint_with_history(
+            context_cfg,
+            previous_results=history,
+            context_window_seconds=context_window_seconds,
+            provider=draft_provider,
+        ),
+    )
+
+    click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+
+    if not no_write:
+        if not context_logging_allowed(context_cfg):
+            click.echo("Context logging is disabled. Run `secondbrain-agent context on` or use --no-write.")
+        else:
+            write_context_events(
+                context_cfg,
+                [context_kernel_event(payload)],
+            )
+            click.echo(f"wrote_event: {context_cfg.events_path}")
+            if not no_update_context:
+                current = encode_current_context(context_cfg, provider=None)
+                click.echo(f"updated_context: {context_cfg.current_context_path}")
+                click.echo(f"activity_type: {current.get('activity_type')}")
+    if captured_path is not None and not keep_capture:
+        captured_path.unlink(missing_ok=True)
+
+
+def context_kernel_event(payload: dict) -> object:
+    from secondbrain_agent.context_kernel import ActivityEvent, now_iso
+
+    return ActivityEvent(now_iso(), "camera", "activity_classification", payload)
+
+
+def _camera_monitor_handler(state: CameraMonitorState):
+    class CameraMonitorHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002 - stdlib signature.
+            return None
+
+        def do_GET(self) -> None:  # noqa: N802 - stdlib callback.
+            path = self.path.split("?", 1)[0]
+            if path in {"/", "/index.html"}:
+                _send_response(self, "text/html; charset=utf-8", render_camera_monitor_html().encode("utf-8"))
+                return
+            if path == "/state.json":
+                _send_response(self, "application/json; charset=utf-8", monitor_state_json(state))
+                return
+            if path == "/frame.jpg":
+                try:
+                    data = state.frame_path.read_bytes()
+                except OSError:
+                    self.send_error(404, "No frame available yet")
+                    return
+                _send_response(self, "image/jpeg", data)
+                return
+            self.send_error(404)
+
+    return CameraMonitorHandler
+
+
+def _send_response(handler: BaseHTTPRequestHandler, content_type: str, body: bytes) -> None:
+    handler.send_response(200)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def _classify_camera_frame(
+    *,
+    provider,
+    context_cfg,
+    frame_path: Path,
+    previous_results: list[dict] | None = None,
+    context_window_seconds: int = 0,
+    context_hint: CameraActivityContext | None = None,
+) -> dict:
+    image = _image_input_from_path(frame_path)
+    resolved_context_hint = context_hint or _camera_context_hint_with_history(
+        context_cfg,
+        previous_results=previous_results or [],
+        context_window_seconds=context_window_seconds,
+    )
+    request_id = f"camera-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{image.sha256[:16]}"
+    result = CameraActivityClassifier(provider).classify(image, resolved_context_hint, request_id=request_id)
+    payload = result.to_event_payload(image_sha256=image.sha256)
+    payload["classified_at"] = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    payload["context_window_seconds"] = context_window_seconds
+    payload["previous_result_count"] = len(previous_results or [])
+    return payload
+
+
+def _adaptive_camera_context_window_seconds(previous_results: list[dict]) -> int:
+    if not previous_results:
+        return 0
+    try:
+        confidence = float(previous_results[-1].get("confidence") or 0)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    if confidence < 0.45:
+        return 0
+    if confidence < 0.65:
+        return 15
+    return 30
+
+
+def _history_for_camera_context(previous_results: list[dict], *, window_seconds: int) -> list[dict]:
+    if window_seconds <= 0:
+        return []
+    now_monotonic = time.monotonic()
+    filtered: list[dict] = []
+    for item in previous_results:
+        try:
+            confidence = float(item.get("confidence") or 0)
+            age_seconds = now_monotonic - float(item.get("_monotonic", now_monotonic))
+        except (TypeError, ValueError):
+            continue
+        label = str(item.get("primary_label") or item.get("activity_type") or "unknown")
+        if age_seconds <= window_seconds and confidence >= 0.45 and label != "unknown":
+            filtered.append(item)
+    return [{key: value for key, value in item.items() if key != "_monotonic"} for item in filtered[-3:]]
+
+
+def _usable_camera_history_payloads(previous_results: list[dict]) -> list[dict]:
+    usable: list[dict] = []
+    for item in previous_results:
+        try:
+            confidence = float(item.get("confidence") or 0)
+        except (TypeError, ValueError):
+            continue
+        label = str(item.get("primary_label") or item.get("activity_type") or "unknown")
+        if confidence >= 0.45 and label != "unknown":
+            usable.append(item)
+    return usable[-3:]
+
+
+def _recent_camera_activity_history(context_cfg, *, limit: int = 10) -> list[dict]:
+    events = [
+        event
+        for event in read_context_events(context_cfg, since_minutes=getattr(context_cfg, "recent_window_minutes", 30))
+        if event.get("source") == "camera" and event.get("event_type") == "activity_classification"
+    ]
+    return events[-limit:]
+
+
+@dataclass
+class CameraFusionRuntime:
+    url: str
+    state: CameraMonitorState
+    server: ThreadingHTTPServer
+    stop_event: threading.Event
+    threads: list[threading.Thread]
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        for thread in self.threads:
+            thread.join(timeout=2.0)
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _camera_fusion_settings(cfg: dict) -> dict[str, Any]:
+    context_kernel_cfg = cfg.get("context_kernel", {}) or {}
+    collectors = context_kernel_cfg.get("collectors", {}) or {}
+    camera_cfg = collectors.get("camera", {}) or {}
+    fusion_cfg = camera_cfg.get("fusion", {}) or {}
+    if not isinstance(fusion_cfg, dict):
+        raise click.ClickException("Invalid config value: context_kernel.collectors.camera.fusion must be a map.")
+    enabled_default = bool(camera_cfg.get("enabled", False)) and bool(fusion_cfg.get("enabled", False))
+    return {
+        "enabled": _optional_bool(fusion_cfg.get("enabled", enabled_default), "context_kernel.collectors.camera.fusion.enabled"),
+        "ui_enabled": _optional_bool(
+            fusion_cfg.get("ui_enabled", fusion_cfg.get("enabled", enabled_default)),
+            "context_kernel.collectors.camera.fusion.ui_enabled",
+        ),
+        "host": str(fusion_cfg.get("host", "127.0.0.1")),
+        "port": int(fusion_cfg.get("port", 8791)),
+        "device": str(fusion_cfg.get("device", camera_cfg.get("device", "/dev/video0"))),
+        "frame_interval": float(fusion_cfg.get("frame_interval_seconds", 1.0)),
+        "classify_interval": float(fusion_cfg.get("classify_interval_seconds", 5.0)),
+        "write_events": _optional_bool(
+            fusion_cfg.get("write_events", True),
+            "context_kernel.collectors.camera.fusion.write_events",
+        ),
+    }
+
+
+def _start_camera_fusion_runtime(
+    ctx: click.Context,
+    *,
+    context_cfg,
+    host: str,
+    port: int,
+    device: str,
+    frame_interval: float,
+    classify_interval: float,
+    write_events_enabled: bool,
+) -> CameraFusionRuntime:
+    cfg = ctx.obj["cfg"]
+    provider = _build_camera_vlm_provider_from_llm_config(cfg)
+    draft_provider = _optional_context_provider(ctx, context_cfg)
+    frame_path = context_cfg.storage_dir / "camera_monitor_frame.jpg"
+    state = CameraMonitorState(frame_path=frame_path)
+    server = ThreadingHTTPServer((host, port), _camera_monitor_handler(state))
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    previous_results: list[dict] = []
+    previous_results_lock = threading.Lock()
+    stop_event = threading.Event()
+    frame_ready = threading.Event()
+    last_classified = {"value": 0.0}
+
+    def capture_loop() -> None:
+        temp_frame_path = frame_path.with_name(f"{frame_path.stem}.next{frame_path.suffix}")
+        while not stop_event.is_set():
+            cycle_started = time.monotonic()
+            try:
+                state.update_phase("capturing", f"capturing {device}")
+                _capture_camera_frame(context_cfg, device=device, output_path=temp_frame_path)
+                temp_frame_path.replace(frame_path)
+                state.update_frame(frame_path)
+                frame_ready.set()
+            except Exception as exc:  # noqa: BLE001 - monitor should keep serving latest state.
+                state.update_error(str(exc))
+                click.echo(f"[camera-fusion:capture] {exc}")
+            elapsed = time.monotonic() - cycle_started
+            stop_event.wait(max(0.0, frame_interval - elapsed))
+
+    def current_history() -> tuple[list[dict], int]:
+        with previous_results_lock:
+            history_source = list(previous_results)
+        context_window_seconds = _adaptive_camera_context_window_seconds(history_source)
+        return _history_for_camera_context(history_source, window_seconds=context_window_seconds), context_window_seconds
+
+    def context_hint_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                history, context_window_seconds = current_history()
+                context_hint = _camera_context_hint_with_history(
+                    context_cfg,
+                    previous_results=history,
+                    context_window_seconds=context_window_seconds,
+                    provider=draft_provider,
+                )
+                state.update_context_hint(_camera_context_hint_payload(context_hint))
+                if state.phase not in {"vlm_waiting", "error"}:
+                    state.update_phase("observing", "fast draft refreshed")
+            except Exception as exc:  # noqa: BLE001 - context hint UI must not block VLM loop.
+                state.update_error(str(exc))
+                click.echo(f"[camera-fusion:context] {exc}")
+            stop_event.wait(1.0)
+
+    def classify_loop() -> None:
+        while not stop_event.is_set():
+            if not frame_ready.wait(timeout=max(0.1, min(1.0, frame_interval))):
+                continue
+            try:
+                now_monotonic = time.monotonic()
+                if now_monotonic - last_classified["value"] < max(0.1, classify_interval):
+                    stop_event.wait(max(0.0, min(0.25, classify_interval)))
+                    continue
+                history, context_window_seconds = current_history()
+                context_hint = _camera_context_hint_with_history(
+                    context_cfg,
+                    previous_results=history,
+                    context_window_seconds=context_window_seconds,
+                    provider=draft_provider,
+                )
+                hint_payload = _camera_context_hint_payload(context_hint)
+                state.update_context_hint(hint_payload)
+                state.start_vlm(hint_payload)
+                payload = _classify_camera_frame(
+                    provider=provider,
+                    context_cfg=context_cfg,
+                    frame_path=frame_path,
+                    previous_results=history,
+                    context_window_seconds=context_window_seconds,
+                    context_hint=context_hint,
+                )
+                state.update_result(payload)
+                click.echo(_format_camera_monitor_judgement({**payload, "context_hint": hint_payload}))
+                with previous_results_lock:
+                    previous_results.append(
+                        {
+                            **payload,
+                            "timestamp": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+                            "_monotonic": now_monotonic,
+                        }
+                    )
+                    del previous_results[:-60]
+                last_classified["value"] = now_monotonic
+                if write_events_enabled and context_logging_allowed(context_cfg):
+                    write_context_events(context_cfg, [context_kernel_event(payload)])
+                    encode_current_context(context_cfg, provider=None)
+            except Exception as exc:  # noqa: BLE001 - monitor should keep serving latest state.
+                state.update_error(str(exc))
+                click.echo(f"[camera-fusion] {exc}")
+            stop_event.wait(max(0.0, min(0.25, classify_interval)))
+
+    threads = [
+        server_thread,
+        threading.Thread(target=capture_loop, daemon=True),
+        threading.Thread(target=context_hint_loop, daemon=True),
+        threading.Thread(target=classify_loop, daemon=True),
+    ]
+    for thread in threads[1:]:
+        thread.start()
+    return CameraFusionRuntime(
+        url=f"http://{host}:{port}",
+        state=state,
+        server=server,
+        stop_event=stop_event,
+        threads=threads,
+    )
+
+
+@main.command(name="camera-monitor")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Host for the local camera monitor web UI.")
+@click.option("--port", default=8791, show_default=True, type=int, help="Port for the local camera monitor web UI.")
+@click.option("--device", default="/dev/video0", show_default=True, help="Camera device to capture.")
+@click.option("--frame-interval", default=1.0, show_default=True, type=float, help="Seconds between frame captures.")
+@click.option("--classify-interval", default=5.0, show_default=True, type=float, help="Seconds between VLM classifications.")
+@click.option("--no-write", is_flag=True, help="Do not write camera activity events to Context Kernel.")
+@click.pass_context
+def camera_monitor(
+    ctx: click.Context,
+    host: str,
+    port: int,
+    device: str,
+    frame_interval: float,
+    classify_interval: float,
+    no_write: bool,
+) -> None:
+    """Continuously show camera frames with VLM activity overlay."""
+    cfg = ctx.obj["cfg"]
+    config_path = Path(ctx.obj["config_path"])
+    context_cfg = context_kernel_config_from_mapping(cfg, base_dir=config_path.parent)
+    runtime = _start_camera_fusion_runtime(
+        ctx,
+        context_cfg=context_cfg,
+        host=host,
+        port=port,
+        device=device,
+        frame_interval=max(0.1, frame_interval),
+        classify_interval=max(0.1, classify_interval),
+        write_events_enabled=not no_write,
+    )
+    click.echo(f"camera_monitor_url: {runtime.url}")
+    click.echo("Press Ctrl+C to stop.")
+    try:
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        click.echo("\nCamera monitor stopped.")
+    finally:
+        runtime.stop()
 
 
 @main.command(name="import")
@@ -1152,6 +1812,1218 @@ def browser_service(ctx: click.Context, host: str, port: int) -> None:
         service.serve_forever()
     except KeyboardInterrupt:
         click.echo("\nBrowser service stopped.")
+
+
+@main.group(name="context")
+@click.pass_context
+def context_cmd(ctx: click.Context) -> None:
+    """Capture desktop activity signals and infer the current work context."""
+    cfg = ctx.obj["cfg"]
+    config_path = Path(ctx.obj["config_path"])
+    context_cfg = context_kernel_config_from_mapping(cfg, base_dir=config_path.parent)
+    ctx.obj["context_cfg"] = context_cfg
+
+
+def _set_context_logging(ctx: click.Context, enabled: bool) -> None:
+    context_cfg = ctx.obj["context_cfg"]
+    state = set_context_logging_enabled(context_cfg, enabled)
+    click.echo(f"[Context Kernel] logging {'enabled' if enabled else 'disabled'}")
+    click.echo(f"state_path: {context_cfg.state_path}")
+    click.echo(f"updated_at: {state.get('updated_at')}")
+
+
+@context_cmd.command(name="off")
+@click.pass_context
+def context_off(ctx: click.Context) -> None:
+    """Disable context logging with one command."""
+    _set_context_logging(ctx, False)
+
+
+@context_cmd.command(name="on")
+@click.pass_context
+def context_on(ctx: click.Context) -> None:
+    """Enable context logging."""
+    _set_context_logging(ctx, True)
+
+
+@context_cmd.command(name="pause")
+@click.pass_context
+def context_pause(ctx: click.Context) -> None:
+    """Alias for context off."""
+    _set_context_logging(ctx, False)
+
+
+@context_cmd.command(name="resume")
+@click.pass_context
+def context_resume(ctx: click.Context) -> None:
+    """Alias for context on."""
+    _set_context_logging(ctx, True)
+
+
+@context_cmd.command(name="status")
+@click.pass_context
+def context_status(ctx: click.Context) -> None:
+    """Show context logging state and storage paths."""
+    context_cfg = ctx.obj["context_cfg"]
+    state = read_context_state(context_cfg)
+    click.echo("[Context Kernel]")
+    click.echo(f"enabled: {context_cfg.enabled}")
+    click.echo(f"logging_enabled: {state.get('logging_enabled', True)}")
+    click.echo(f"collection_profile: {context_cfg.collection_profile}")
+    click.echo(f"storage_dir: {context_cfg.storage_dir}")
+    click.echo(f"raw_buffer_path: {context_cfg.raw_buffer_path}")
+    click.echo(f"events_path: {context_cfg.events_path}")
+    click.echo(f"context_episodes_path: {context_cfg.context_episodes_path}")
+    click.echo(f"daily_synthesis_dir: {context_cfg.daily_synthesis_dir}")
+    click.echo(f"permanent_candidates_path: {context_cfg.permanent_candidates_path}")
+    click.echo(f"current_context_path: {context_cfg.current_context_path}")
+    click.echo(f"runtime.interval_seconds: {context_cfg.run_interval_seconds}")
+    click.echo(f"runner_status: {state.get('runner_status', 'stopped')}")
+    if state.get("runner_pid"):
+        click.echo(f"runner_pid: {state.get('runner_pid')}")
+    if state.get("last_runner_pid"):
+        click.echo(f"last_runner_pid: {state.get('last_runner_pid')}")
+    if state.get("last_context_at"):
+        click.echo(f"last_context_at: {state.get('last_context_at')}")
+    if state.get("last_context_task"):
+        click.echo(f"last_context_task: {state.get('last_context_task')}")
+
+
+@context_cmd.command(name="pull")
+@click.option("--dry-run", is_flag=True, help="Collect and print events without writing files.")
+@click.option(
+    "--duration",
+    type=float,
+    default=None,
+    help="Input activity sample duration in seconds. Defaults to context_kernel.collectors.keyboard.sample_seconds.",
+)
+@click.option("--no-llm", is_flag=True, help="Do not call an LLM even if context_kernel.encoder.llm_enabled=true.")
+@click.pass_context
+def context_pull(ctx: click.Context, dry_run: bool, duration: float | None, no_llm: bool) -> None:
+    """Collect one desktop context snapshot and print the inferred context."""
+    cfg = ctx.obj["cfg"]
+    context_cfg = ctx.obj["context_cfg"]
+    _print_run_settings(
+        ctx,
+        "context pull",
+        {
+            "dry_run": dry_run,
+            "collection_profile": context_cfg.collection_profile,
+            "logging_enabled": context_logging_allowed(context_cfg),
+            "storage_dir": context_cfg.storage_dir,
+            "activitywatch.enabled": context_cfg.activitywatch_enabled,
+            "input.enabled": context_cfg.input_enabled,
+            "mouse.enabled": context_cfg.mouse_enabled,
+            "camera.enabled": context_cfg.camera_enabled,
+            "llm.enabled": context_cfg.llm_enabled and not no_llm,
+        },
+    )
+    if not context_logging_allowed(context_cfg) and not dry_run:
+        click.echo("Context logging is disabled. Run `secondbrain-agent context on` to enable it.")
+        return
+    if dry_run:
+        events = collect_context_snapshot(context_cfg, duration_seconds=duration)
+        click.echo(dump_context_yaml({"events": [event.as_dict() for event in events]}).rstrip())
+        return
+    current = _run_context_cycle(ctx, duration=duration, no_llm=no_llm)
+    _print_context(current)
+
+
+@context_cmd.command(name="run")
+@click.option(
+    "--interval",
+    type=float,
+    default=None,
+    help="Seconds between real-time context cycles. Defaults to context_kernel.runtime.interval_seconds.",
+)
+@click.option("--once", is_flag=True, help="Run one real-time cycle and exit. Useful for service tests.")
+@click.option("--no-llm", is_flag=True, help="Do not call an LLM even if context_kernel.encoder.llm_enabled=true.")
+@click.option("--quiet", is_flag=True, help="Update files and state without printing every cycle.")
+@click.option(
+    "--camera-ui/--no-camera-ui",
+    default=None,
+    help="Start the integrated camera/VLM fusion browser UI with this context runner.",
+)
+@click.pass_context
+def context_run(
+    ctx: click.Context,
+    interval: float | None,
+    once: bool,
+    no_llm: bool,
+    quiet: bool,
+    camera_ui: bool | None,
+) -> None:
+    """Continuously monitor desktop signals and update the current context."""
+    context_cfg = ctx.obj["context_cfg"]
+    effective_interval = max(0.2, interval if interval is not None else context_cfg.run_interval_seconds)
+    output_interval = max(0.1, min(context_cfg.run_output_interval_seconds, 0.9))
+    camera_settings = _camera_fusion_settings(ctx.obj["cfg"])
+    camera_ui_enabled = bool(camera_ui) if camera_ui is not None else bool(camera_settings["enabled"] and camera_settings["ui_enabled"])
+    _print_run_settings(
+        ctx,
+        "context run",
+        {
+            "interval_seconds": effective_interval,
+            "output_interval_seconds": output_interval,
+            "output_mode": context_cfg.run_output_mode,
+            "output_detail": context_cfg.run_output_detail,
+            "output_sections": ", ".join(context_cfg.run_output_sections) if context_cfg.run_output_sections else "default",
+            "signal_sample_seconds": context_cfg.run_signal_sample_seconds,
+            "once": once,
+            "collection_profile": context_cfg.collection_profile,
+            "logging_enabled": context_logging_allowed(context_cfg),
+            "storage_dir": context_cfg.storage_dir,
+            "input.collector": (
+                "xinput_working_memory"
+                if (
+                    context_cfg.input_enabled
+                    and context_cfg.input_collect_typing_context
+                    and context_cfg.input_continuous_collector
+                    and shutil.which("xinput")
+                )
+                else "cycle_sample"
+            ),
+            "llm.enabled": context_cfg.llm_enabled and not no_llm,
+            "camera_fusion.enabled": camera_ui_enabled and not once,
+            "camera_fusion.url": f"http://{camera_settings['host']}:{camera_settings['port']}",
+        },
+    )
+    if not context_cfg.enabled:
+        click.echo("Context Kernel is disabled by config: context_kernel.enabled=false")
+        return
+
+    update_context_runtime_state(
+        context_cfg,
+        runner_status="running",
+        runner_pid=os.getpid(),
+        runner_started_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        run_interval_seconds=effective_interval,
+        cycle_count=0,
+        last_error=None,
+    )
+    cycle_count = 0
+    last_live_output = 0.0
+    latest_context: dict | None = None
+    latest_boundary: dict = {}
+    typing_buffer: list[dict] = []
+    typing_state: dict[str, Any] = {}
+    camera_runtime: CameraFusionRuntime | None = None
+    state = read_context_state(context_cfg)
+    current_segment = state.get("current_segment")
+    if not isinstance(current_segment, dict):
+        current_segment = None
+    input_memory: XInputWorkingMemory | None = None
+    if camera_ui_enabled and not once:
+        try:
+            camera_runtime = _start_camera_fusion_runtime(
+                ctx,
+                context_cfg=context_cfg,
+                host=str(camera_settings["host"]),
+                port=int(camera_settings["port"]),
+                device=str(camera_settings["device"]),
+                frame_interval=max(0.1, float(camera_settings["frame_interval"])),
+                classify_interval=max(0.1, float(camera_settings["classify_interval"])),
+                write_events_enabled=bool(camera_settings["write_events"]),
+            )
+            if not quiet:
+                click.echo(f"[Context Kernel] camera fusion UI: {camera_runtime.url}")
+        except Exception as exc:  # noqa: BLE001 - context runner should still work without camera UI.
+            camera_runtime = None
+            click.echo(f"[Context Kernel] camera fusion disabled after startup failure: {exc}")
+    if (
+        context_cfg.input_enabled
+        and context_cfg.input_collect_typing_context
+        and context_cfg.input_continuous_collector
+        and shutil.which("xinput")
+    ):
+        candidate_memory = XInputWorkingMemory(context_cfg)
+        if candidate_memory.start():
+            input_memory = candidate_memory
+            update_context_runtime_state(
+                context_cfg,
+                input_collector="xinput_working_memory",
+                input_collector_status="running",
+            )
+        else:
+            update_context_runtime_state(
+                context_cfg,
+                input_collector="cycle_sample",
+                input_collector_status="fallback",
+            )
+    try:
+        while True:
+            cycle_started = time.monotonic()
+            if not context_logging_allowed(context_cfg):
+                update_context_runtime_state(
+                    context_cfg,
+                    runner_status="paused",
+                    runner_pid=os.getpid(),
+                    last_skip_reason="logging_disabled",
+                )
+                if not quiet:
+                    click.echo("[Context Kernel] paused: logging disabled")
+            else:
+                try:
+                    current, current_segment, boundary = _run_context_realtime_cycle(
+                        ctx,
+                        current_segment=current_segment,
+                        typing_buffer=typing_buffer,
+                        typing_state=typing_state,
+                        input_memory=input_memory,
+                        no_llm=no_llm,
+                    )
+                    latest_context = current
+                    latest_boundary = boundary
+                    cycle_count += 1
+                    update_context_runtime_state(
+                        context_cfg,
+                        runner_status="running",
+                        runner_pid=os.getpid(),
+                        cycle_count=cycle_count,
+                        last_context_at=current.get("timestamp"),
+                        last_context_task=current.get("active_task"),
+                        last_context_confidence=current.get("confidence"),
+                        last_context_importance=current.get("importance_score"),
+                        last_boundary_reason=boundary.get("reason"),
+                        last_prediction_error=boundary.get("prediction_error"),
+                        current_segment=current_segment,
+                        last_error=None,
+                    )
+                    if not quiet and once:
+                        _print_context(current)
+                except Exception as exc:  # noqa: BLE001 - real-time runner should record failures.
+                    update_context_runtime_state(
+                        context_cfg,
+                        runner_status="error",
+                        runner_pid=os.getpid(),
+                        last_error=str(exc),
+                    )
+                    if not quiet:
+                        click.echo(f"[Context Kernel] cycle error: {exc}")
+            if once:
+                break
+            elapsed = time.monotonic() - cycle_started
+            remaining = max(0.0, effective_interval - elapsed)
+            sleep_started = time.monotonic()
+            while True:
+                now_monotonic = time.monotonic()
+                if not quiet and latest_context is not None and (
+                    last_live_output == 0.0 or now_monotonic - last_live_output >= output_interval
+                ):
+                    _print_live_context(latest_context, latest_boundary, cycle_count, context_cfg)
+                    last_live_output = now_monotonic
+                if now_monotonic - sleep_started >= remaining:
+                    break
+                time.sleep(min(output_interval, max(0.0, remaining - (now_monotonic - sleep_started))))
+    except KeyboardInterrupt:
+        click.echo("\nContext runner stopped.")
+    finally:
+        if camera_runtime is not None:
+            camera_runtime.stop()
+        if input_memory is not None:
+            input_memory.stop()
+        state = read_context_state(context_cfg)
+        final_segment = state.get("current_segment")
+        if isinstance(final_segment, dict):
+            persist_context_segment(
+                context_cfg,
+                final_segment,
+                boundary_reason="runner_stopped",
+                prediction_error_score=0.0,
+            )
+        update_context_runtime_state(
+            context_cfg,
+            runner_status="stopped",
+            runner_pid=None,
+            last_runner_pid=os.getpid(),
+            runner_stopped_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+            current_segment=None,
+        )
+
+
+def _context_provider(ctx: click.Context, context_cfg, *, no_llm: bool) -> LLMProvider | None:
+    if context_cfg.llm_enabled and not no_llm:
+        return _build_llm_provider(ctx.obj["cfg"])
+    return None
+
+
+def _optional_context_provider(ctx: click.Context, context_cfg) -> LLMProvider | None:
+    try:
+        return _context_provider(ctx, context_cfg, no_llm=False)
+    except Exception as exc:  # noqa: BLE001 - fast draft must fall back to rule-based.
+        click.echo(f"[Context Kernel] fast draft LLM unavailable, using rule-based draft: {exc}")
+        return None
+
+
+def _run_context_cycle(
+    ctx: click.Context,
+    *,
+    duration: float | None,
+    no_llm: bool,
+) -> dict:
+    context_cfg = ctx.obj["context_cfg"]
+    events = collect_context_snapshot(context_cfg, duration_seconds=duration)
+    write_context_events(context_cfg, events)
+    provider = _context_provider(ctx, context_cfg, no_llm=no_llm)
+    try:
+        return encode_current_context(context_cfg, provider=provider)
+    except Exception as exc:  # noqa: BLE001 - fallback keeps local logging useful.
+        click.echo(f"[Context Kernel] LLM/context encoding failed, retrying rule-based: {exc}")
+        return encode_current_context(context_cfg, provider=None)
+
+
+def _run_context_realtime_cycle(
+    ctx: click.Context,
+    *,
+    current_segment: dict | None,
+    typing_buffer: list[dict],
+    typing_state: dict[str, Any],
+    input_memory: XInputWorkingMemory | None = None,
+    no_llm: bool,
+) -> tuple[dict, dict, dict]:
+    context_cfg = ctx.obj["context_cfg"]
+    if input_memory is not None:
+        input_event = input_memory.snapshot()
+        events = collect_context_snapshot(
+            context_cfg,
+            duration_seconds=0.0,
+            input_event_override=input_event,
+        )
+    else:
+        sample_seconds = _context_realtime_sample_seconds(context_cfg)
+        events = collect_context_snapshot(context_cfg, duration_seconds=sample_seconds)
+    write_context_raw_buffer(context_cfg, events)
+    event_payloads = [event.as_dict() for event in events]
+    event_payloads.extend(_recent_camera_activity_history(context_cfg, limit=3))
+    _update_typing_buffer(typing_buffer, event_payloads, context_cfg)
+    rolling_typing = _rolling_typing_event(typing_buffer, context_cfg)
+    if rolling_typing:
+        event_payloads.append(rolling_typing)
+    typing_block = _update_typing_blocks(typing_state, typing_buffer, event_payloads, context_cfg)
+    if typing_block:
+        event_payloads.append(typing_block)
+    provider = _context_provider(ctx, context_cfg, no_llm=no_llm)
+    try:
+        current = infer_current_context(
+            context_cfg,
+            event_payloads,
+            provider=provider,
+            persist_current=True,
+            persist_memory=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        click.echo(f"[Context Kernel] LLM/context encoding failed, retrying rule-based: {exc}")
+        current = infer_current_context(
+            context_cfg,
+            event_payloads,
+            provider=None,
+            persist_current=True,
+            persist_memory=False,
+        )
+    _attach_live_typing_display(current, event_payloads)
+
+    should_close, reason, error_score = should_close_segment(context_cfg, current_segment, current)
+    boundary = {
+        "reason": reason,
+        "prediction_error": error_score,
+        "signature": context_segment_signature(current),
+    }
+    if current_segment is None:
+        return current, start_context_segment(current), boundary
+    if should_close:
+        persist_context_segment(
+            context_cfg,
+            current_segment,
+            boundary_reason=reason,
+            prediction_error_score=error_score,
+        )
+        return current, start_context_segment(current), boundary
+    return current, update_context_segment(current_segment, current), boundary
+
+
+def _context_realtime_sample_seconds(context_cfg) -> float:
+    sample_seconds = float(getattr(context_cfg, "run_signal_sample_seconds", 0.2) or 0.2)
+    if getattr(context_cfg, "input_collect_typing_context", False):
+        sample_seconds = max(
+            sample_seconds,
+            float(getattr(context_cfg, "run_interval_seconds", 1.0) or 1.0),
+            float(getattr(context_cfg, "input_sample_seconds", 2.0) or 2.0),
+        )
+    return sample_seconds
+
+
+@context_cmd.command(name="current")
+@click.option("--json", "json_output", is_flag=True, help="Print machine-readable JSON.")
+@click.pass_context
+def context_current(ctx: click.Context, json_output: bool) -> None:
+    """Print the latest inferred current context."""
+    context_cfg = ctx.obj["context_cfg"]
+    current = read_current_context(context_cfg)
+    if current is None:
+        click.echo("No current context found. Run `secondbrain-agent context pull` first.")
+        return
+    if json_output:
+        click.echo(json.dumps(current, ensure_ascii=False, indent=2))
+        return
+    _print_context(current)
+
+
+@context_cmd.command(name="events")
+@click.option("--last", "last_minutes", default=30, show_default=True, type=int, help="Recent window in minutes.")
+@click.option("--limit", default=20, show_default=True, type=int, help="Maximum events to print.")
+@click.option("--json", "json_output", is_flag=True, help="Print machine-readable JSON.")
+@click.pass_context
+def context_events(ctx: click.Context, last_minutes: int, limit: int, json_output: bool) -> None:
+    """Print recent desktop activity events."""
+    context_cfg = ctx.obj["context_cfg"]
+    events = read_context_events(context_cfg, since_minutes=last_minutes)[-limit:]
+    if json_output:
+        click.echo(json.dumps(events, ensure_ascii=False, indent=2))
+        return
+    click.echo(f"[Context Events] last={last_minutes}m count={len(events)}")
+    for event in events:
+        ts = event.get("timestamp", "")
+        source = event.get("source", "")
+        event_type = event.get("event_type", "")
+        title = event.get("title") or event.get("active_task") or event.get("app") or ""
+        click.echo(f"- {ts} [{source}:{event_type}] {title}")
+
+
+def _update_typing_buffer(typing_buffer: list[dict], event_payloads: list[dict], context_cfg) -> None:
+    now = time.monotonic()
+    window_context = _typing_window_context(event_payloads)
+    for event in event_payloads:
+        if event.get("source") != "input":
+            continue
+        excerpt = str(event.get("typing_excerpt") or "")
+        summary = str(event.get("typing_summary") or "")
+        key_events = int(event.get("key_events") or 0)
+        mouse_button_events = int(event.get("mouse_button_events") or 0)
+        mouse_motion_events = int(event.get("mouse_motion_events") or 0)
+        if not excerpt and not summary and key_events <= 0 and mouse_button_events <= 0 and mouse_motion_events <= 0:
+            continue
+        typing_buffer.append(
+            {
+                "monotonic": now,
+                "timestamp": event.get("timestamp"),
+                "excerpt": excerpt,
+                "summary": summary,
+                "key_events": key_events,
+                "mouse_button_events": mouse_button_events,
+                "mouse_motion_events": mouse_motion_events,
+                "char_count": int(event.get("char_count") or len(excerpt)),
+                "masked_spans_count": int(event.get("masked_spans_count") or 0),
+                "typing_capture_method": event.get("typing_capture_method"),
+                "typing_text_status": event.get("typing_text_status"),
+                "typing_key_sequence": event.get("typing_key_sequence"),
+                "input_method": event.get("input_method"),
+                "window_signature": window_context.get("signature"),
+                "window_title": window_context.get("title"),
+                "app": window_context.get("app"),
+            }
+        )
+    max_age = max(1, int(getattr(context_cfg, "input_typing_buffer_seconds", 60) or 60))
+    cutoff = now - max_age
+    typing_buffer[:] = [item for item in typing_buffer if float(item.get("monotonic") or 0) >= cutoff]
+
+
+def _typing_window_context(event_payloads: list[dict]) -> dict[str, str]:
+    for event in reversed(event_payloads):
+        if event.get("source") == "desktop" and event.get("event_type") == "active_window":
+            app = str(event.get("app") or "")
+            title = str(event.get("title") or "")
+            window_id = str(event.get("window_id") or "")
+            signature = "|".join([app.lower(), window_id, title.lower()])
+            return {"signature": signature, "app": app, "title": title}
+    return {"signature": "", "app": "", "title": ""}
+
+
+def _rolling_typing_event(typing_buffer: list[dict], context_cfg) -> dict | None:
+    if not typing_buffer:
+        return None
+    excerpts = [str(item.get("excerpt") or "") for item in typing_buffer if item.get("excerpt")]
+    summaries = [str(item.get("summary") or "") for item in typing_buffer if item.get("summary")]
+    key_sequences = [str(item.get("typing_key_sequence") or "") for item in typing_buffer if item.get("typing_key_sequence")]
+    source_methods = [str(item.get("typing_capture_method") or "") for item in typing_buffer]
+    source_input_methods = [str(item.get("input_method") or "") for item in typing_buffer]
+    max_chars = int(getattr(context_cfg, "input_max_excerpt_chars", 2000) or 2000)
+    prefer_excerpts = any("atspi" in method for method in source_methods)
+    should_compose_hangul = any("hangul_2beolsik" in method for method in source_methods) or any(
+        str(method).lower() in {"hangul", "ko:hangul"} or "hangul" in str(method).lower()
+        for method in source_input_methods
+    )
+    if key_sequences and not prefer_excerpts and (
+        should_compose_hangul or any("<|hangul_toggle|>" in seq for seq in key_sequences)
+    ):
+        raw_key_sequence = "".join(key_sequences)
+        excerpt = compose_keyboard_sequence(raw_key_sequence, default_hangul=should_compose_hangul)
+    else:
+        raw_key_sequence = ""
+        excerpt = " ".join(excerpts).strip()
+    if len(excerpt) > max_chars:
+        excerpt = excerpt[-max_chars:]
+    summary = summarize_typing_text(excerpt) if excerpt else " ".join(summaries).strip()
+    if not summary:
+        summary = _summarize_typing_terms(excerpt)
+    key_events = sum(int(item.get("key_events") or 0) for item in typing_buffer)
+    mouse_button_events = sum(int(item.get("mouse_button_events") or 0) for item in typing_buffer)
+    mouse_motion_events = sum(int(item.get("mouse_motion_events") or 0) for item in typing_buffer)
+    char_count = sum(int(item.get("char_count") or 0) for item in typing_buffer)
+    masked_spans = sum(int(item.get("masked_spans_count") or 0) for item in typing_buffer)
+    now = time.monotonic()
+    last_input_age = max(0.0, now - float(typing_buffer[-1].get("monotonic") or now))
+    attention_hold = max(1, int(getattr(context_cfg, "input_attention_hold_seconds", 8) or 8))
+    attention_active = last_input_age <= attention_hold
+    source_statuses = [str(item.get("typing_text_status") or "") for item in typing_buffer]
+    text_status = "text_collected" if excerpt or summary else "text_unavailable_from_keycode"
+    if not excerpt and not summary:
+        for status in reversed(source_statuses):
+            if status.startswith("text_unavailable"):
+                text_status = status
+                break
+    capture_method = next((method for method in reversed(source_methods) if method), "rolling_xinput_keycode")
+    input_method = next((method for method in reversed(source_input_methods) if method), "")
+    return {
+        "timestamp": typing_buffer[-1].get("timestamp"),
+        "source": "input",
+        "event_type": "interaction_context_rolling",
+        "sample_seconds": int(getattr(context_cfg, "input_typing_buffer_seconds", 60) or 60),
+        "attention_active": attention_active,
+        "attention_hold_seconds": attention_hold,
+        "last_input_age_seconds": round(last_input_age, 2),
+        "continuous_input": len(typing_buffer) >= 2,
+        "typing_context_collected": bool(excerpt or summary),
+        "typing_capture_method": capture_method,
+        "input_method": input_method,
+        "typing_text_status": text_status,
+        "typing_key_sequence": raw_key_sequence,
+        "typing_excerpt": excerpt,
+        "typing_summary": summary,
+        "raw_typing_stored": False,
+        "typing_excerpt_stored": False,
+        "key_events": key_events,
+        "mouse_button_events": mouse_button_events,
+        "mouse_motion_events": mouse_motion_events,
+        "char_count": char_count,
+        "masked_spans_count": masked_spans,
+    }
+
+
+def _update_typing_blocks(
+    typing_state: dict[str, Any],
+    typing_buffer: list[dict],
+    event_payloads: list[dict],
+    context_cfg,
+) -> dict | None:
+    now = time.monotonic()
+    last_seen = float(typing_state.get("last_seen_monotonic") or 0)
+    new_items = [item for item in typing_buffer if float(item.get("monotonic") or 0) > last_seen]
+    current = typing_state.get("current_block")
+    if isinstance(current, dict) and _typing_block_should_close_without_new_input(current, now, context_cfg):
+        typing_state["last_closed_block"] = _finalize_typing_block(current, typing_state, context_cfg, status="closed")
+        typing_state["current_block"] = None
+        current = None
+    for item in new_items:
+        item_time = float(item.get("monotonic") or now)
+        current = typing_state.get("current_block")
+        if not isinstance(current, dict):
+            current = _start_typing_block(item, typing_state)
+            typing_state["current_block"] = current
+        elif _typing_block_should_close_before_item(current, item, context_cfg):
+            typing_state["last_closed_block"] = _finalize_typing_block(current, typing_state, context_cfg, status="closed")
+            current = _start_typing_block(item, typing_state)
+            typing_state["current_block"] = current
+        current.setdefault("items", []).append(item)
+        current["updated_monotonic"] = item_time
+        current["updated_at"] = item.get("timestamp")
+        current["window_signature"] = item.get("window_signature", "")
+        current["window_title"] = item.get("window_title", "")
+        current["app"] = item.get("app", "")
+        if _typing_item_is_submit_like(item, context_cfg):
+            typing_state["last_closed_block"] = _finalize_typing_block(current, typing_state, context_cfg, status="closed")
+            typing_state["current_block"] = None
+            current = None
+    if new_items:
+        typing_state["last_seen_monotonic"] = max(float(item.get("monotonic") or 0) for item in new_items)
+    current = typing_state.get("current_block")
+    if isinstance(current, dict):
+        return _typing_block_event(current, typing_state, context_cfg, status="active", now=now)
+    closed = typing_state.get("last_closed_block")
+    if isinstance(closed, dict) and closed.get("id") != typing_state.get("last_emitted_closed_block_id"):
+        typing_state["last_emitted_closed_block_id"] = closed.get("id")
+        return closed
+    return None
+
+
+def _start_typing_block(item: dict, typing_state: dict[str, Any]) -> dict[str, Any]:
+    next_index = int(typing_state.get("next_block_index") or 1)
+    typing_state["next_block_index"] = next_index + 1
+    started = float(item.get("monotonic") or time.monotonic())
+    return {
+        "id": f"typing-block-{next_index}",
+        "started_monotonic": started,
+        "updated_monotonic": started,
+        "started_at": item.get("timestamp"),
+        "updated_at": item.get("timestamp"),
+        "window_signature": item.get("window_signature", ""),
+        "window_title": item.get("window_title", ""),
+        "app": item.get("app", ""),
+        "items": [],
+    }
+
+
+def _typing_block_should_close_without_new_input(block: dict, now: float, context_cfg) -> bool:
+    quiet_seconds = float(getattr(context_cfg, "input_typing_block_quiet_seconds", 25.0) or 25.0)
+    last_input = float(block.get("updated_monotonic") or now)
+    return now - last_input >= quiet_seconds
+
+
+def _typing_block_should_close_before_item(block: dict, item: dict, context_cfg) -> bool:
+    item_time = float(item.get("monotonic") or time.monotonic())
+    last_input = float(block.get("updated_monotonic") or item_time)
+    started = float(block.get("started_monotonic") or item_time)
+    quiet_seconds = float(getattr(context_cfg, "input_typing_block_quiet_seconds", 25.0) or 25.0)
+    max_seconds = float(getattr(context_cfg, "input_typing_block_max_seconds", 300.0) or 300.0)
+    max_chars = int(getattr(context_cfg, "input_typing_block_max_chars", 4000) or 4000)
+    if item_time - last_input >= quiet_seconds:
+        return True
+    if item_time - started >= max_seconds:
+        return True
+    if len(_typing_text_from_items(block.get("items", []), context_cfg, max_chars=max_chars + 1)) >= max_chars:
+        return True
+    if getattr(context_cfg, "input_close_block_on_window_change", True):
+        previous_window = str(block.get("window_signature") or "")
+        next_window = str(item.get("window_signature") or "")
+        if previous_window and next_window and previous_window != next_window:
+            return True
+    return False
+
+
+def _typing_item_is_submit_like(item: dict, context_cfg) -> bool:
+    if not getattr(context_cfg, "input_close_block_on_submit_like_action", True):
+        return False
+    text = str(item.get("excerpt") or "")
+    key_sequence = str(item.get("typing_key_sequence") or "")
+    return "\n\n" in text or "\n\n" in key_sequence
+
+
+def _finalize_typing_block(
+    block: dict,
+    typing_state: dict[str, Any],
+    context_cfg,
+    *,
+    status: str,
+) -> dict:
+    event = _typing_block_event(block, typing_state, context_cfg, status=status, now=time.monotonic())
+    _update_typing_episode_summary(typing_state, event, context_cfg)
+    return event
+
+
+def _typing_block_event(
+    block: dict,
+    typing_state: dict[str, Any],
+    context_cfg,
+    *,
+    status: str,
+    now: float,
+) -> dict:
+    items = list(block.get("items", []) or [])
+    max_chars = int(getattr(context_cfg, "input_typing_block_max_chars", 4000) or 4000)
+    tail_chars = int(getattr(context_cfg, "input_typing_tail_chars", 1500) or 1500)
+    full_text = _typing_text_from_items(items, context_cfg, max_chars=max_chars)
+    tail = full_text[-tail_chars:] if len(full_text) > tail_chars else full_text
+    summary = summarize_typing_text(full_text, max_chars=280, max_terms=28)
+    if not summary:
+        summaries = [str(item.get("summary") or "") for item in items if item.get("summary")]
+        summary = " ".join(summaries)[-280:].strip()
+    key_events = sum(int(item.get("key_events") or 0) for item in items)
+    mouse_button_events = sum(int(item.get("mouse_button_events") or 0) for item in items)
+    mouse_motion_events = sum(int(item.get("mouse_motion_events") or 0) for item in items)
+    last_input = float(block.get("updated_monotonic") or now)
+    started = float(block.get("started_monotonic") or now)
+    attention_hold = max(1, int(getattr(context_cfg, "input_attention_hold_seconds", 8) or 8))
+    last_input_age = max(0.0, now - last_input)
+    episode_summary = str(typing_state.get("typing_episode_summary") or "")
+    return {
+        "timestamp": block.get("updated_at"),
+        "source": "input",
+        "event_type": "typing_block_context",
+        "typing_scope": "typing_block",
+        "typing_block_id": block.get("id"),
+        "typing_block_status": status,
+        "typing_block_started_at": block.get("started_at"),
+        "typing_block_updated_at": block.get("updated_at"),
+        "typing_block_age_seconds": round(max(0.0, last_input - started), 2),
+        "typing_block_idle_seconds": round(last_input_age, 2),
+        "typing_block_window_title": block.get("window_title", ""),
+        "typing_block_app": block.get("app", ""),
+        "typing_burst_count": _typing_burst_count(items, context_cfg),
+        "typing_context_collected": bool(tail or summary or episode_summary),
+        "typing_capture_method": "typing_block_state",
+        "typing_text_status": "text_collected" if tail or summary else "no_typing_detected",
+        "typing_excerpt": tail,
+        "typing_tail": tail,
+        "typing_summary": summary or episode_summary,
+        "typing_block_summary": summary,
+        "typing_episode_summary": episode_summary,
+        "typing_excerpt_stored": False,
+        "raw_typing_stored": False,
+        "attention_active": last_input_age <= attention_hold,
+        "attention_hold_seconds": attention_hold,
+        "continuous_input": len(items) >= 2,
+        "last_input_age_seconds": round(last_input_age, 2),
+        "sample_seconds": round(max(0.0, now - started), 2),
+        "key_events": key_events,
+        "mouse_button_events": mouse_button_events,
+        "mouse_motion_events": mouse_motion_events,
+        "char_count": len(full_text),
+        "typing_block_char_count": len(full_text),
+        "masked_spans_count": sum(int(item.get("masked_spans_count") or 0) for item in items),
+    }
+
+
+def _typing_text_from_items(items: list[dict], context_cfg, *, max_chars: int) -> str:
+    if not items:
+        return ""
+    atspi_excerpts = [
+        str(item.get("excerpt") or "")
+        for item in items
+        if "atspi" in str(item.get("typing_capture_method") or "") and item.get("excerpt")
+    ]
+    if atspi_excerpts:
+        return atspi_excerpts[-1][-max_chars:]
+    key_sequences = [str(item.get("typing_key_sequence") or "") for item in items if item.get("typing_key_sequence")]
+    source_methods = [str(item.get("typing_capture_method") or "") for item in items]
+    source_input_methods = [str(item.get("input_method") or "") for item in items]
+    should_compose_hangul = any("hangul_2beolsik" in method for method in source_methods) or any(
+        str(method).lower() in {"hangul", "ko:hangul"} or "hangul" in str(method).lower()
+        for method in source_input_methods
+    )
+    if key_sequences and (
+        should_compose_hangul or any("<|hangul_toggle|>" in seq for seq in key_sequences)
+    ):
+        raw_key_sequence = "".join(key_sequences)
+        return compose_keyboard_sequence(raw_key_sequence, default_hangul=should_compose_hangul)[-max_chars:]
+    excerpts = [str(item.get("excerpt") or "") for item in items if item.get("excerpt")]
+    return " ".join(excerpts).strip()[-max_chars:]
+
+
+def _typing_burst_count(items: list[dict], context_cfg) -> int:
+    if not items:
+        return 0
+    quiet_seconds = float(getattr(context_cfg, "input_typing_burst_quiet_seconds", 2.0) or 2.0)
+    count = 1
+    previous = float(items[0].get("monotonic") or 0)
+    previous_window = str(items[0].get("window_signature") or "")
+    for item in items[1:]:
+        current = float(item.get("monotonic") or previous)
+        current_window = str(item.get("window_signature") or "")
+        if current - previous >= quiet_seconds or (
+            previous_window and current_window and previous_window != current_window
+        ):
+            count += 1
+        previous = current
+        previous_window = current_window
+    return count
+
+
+def _update_typing_episode_summary(typing_state: dict[str, Any], block_event: dict, context_cfg) -> None:
+    if not getattr(context_cfg, "input_typing_episode_summary_enabled", True):
+        return
+    block_summary = str(block_event.get("typing_block_summary") or block_event.get("typing_summary") or "").strip()
+    if not block_summary:
+        return
+    previous = str(typing_state.get("typing_episode_summary") or "").strip()
+    combined = f"{previous} {block_summary}".strip()
+    typing_state["typing_episode_summary"] = summarize_typing_text(combined, max_chars=600, max_terms=40)
+    typing_state["last_episode_summary_monotonic"] = time.monotonic()
+
+
+def _summarize_typing_terms(excerpt: str) -> str:
+    if re.search(r"[가-힣]", excerpt or ""):
+        return summarize_typing_text(excerpt)
+    words = re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}|[가-힣]{2,}", excerpt)
+    seen: list[str] = []
+    for word in words:
+        normalized = word.lower()
+        if normalized not in seen:
+            seen.append(normalized)
+        if len(seen) >= 12:
+            break
+    return " ".join(seen)
+
+
+def _attach_live_typing_display(current: dict, event_payloads: list[dict]) -> None:
+    for event in reversed(event_payloads):
+        if event.get("source") != "input":
+            continue
+        excerpt = str(event.get("typing_excerpt") or "").strip()
+        summary = str(event.get("typing_summary") or "").strip()
+        status = str(event.get("typing_text_status") or "").strip()
+        method = str(event.get("typing_capture_method") or "").strip()
+        unavailable = status.startswith("text_unavailable")
+        if excerpt:
+            current["typing_display"] = excerpt
+        elif summary:
+            current["typing_display"] = summary
+        elif unavailable:
+            current["typing_display"] = ""
+        if unavailable or status == "text_collected":
+            current["typing_text_status"] = status
+        if method:
+            current["typing_capture_method"] = method
+        if excerpt or summary or unavailable:
+            return
+
+
+def _print_context(current: dict) -> None:
+    click.echo("[Current Context]")
+    click.echo(f"judgement: {_context_judgement_line(current)}")
+    click.echo(f"activity: {current.get('activity_type', 'unknown')}")
+    click.echo(f"project: {current.get('active_project', 'unknown')}")
+    click.echo(f"area: {current.get('active_area', 'unknown')}")
+    click.echo(f"task: {current.get('active_task', 'unknown')}")
+    kg_match = current.get("kg_match") or {}
+    if isinstance(kg_match, dict) and kg_match:
+        click.echo(
+            "kg_match: "
+            f"{kg_match.get('title', '(untitled)')} "
+            f"score={kg_match.get('score', 0)}"
+        )
+    if current.get("app"):
+        click.echo(f"app: {current.get('app')}")
+    if current.get("window_title"):
+        click.echo(f"window: {current.get('window_title')}")
+    if current.get("active_file"):
+        click.echo(f"file: {current.get('active_file')}")
+    concepts = current.get("dominant_concepts") or []
+    if concepts:
+        click.echo(f"concepts: {', '.join(str(c) for c in concepts[:12])}")
+    evidence_sources = current.get("evidence_sources") or []
+    if evidence_sources:
+        click.echo(f"evidence: {', '.join(str(s) for s in evidence_sources[:8])}")
+    if current.get("screen_text_summary"):
+        click.echo(f"screen_text: {str(current.get('screen_text_summary'))[:180]}")
+    typing_text = _current_typing_text(current)
+    if typing_text:
+        click.echo(f"typing: {typing_text[:180]}")
+    elif _typing_text_unavailable(current):
+        click.echo(f"typing: {_typing_status_message(current)}")
+    input_activity = current.get("input_activity") or {}
+    if input_activity.get("available"):
+        input_parts = [
+            f"{key}={input_activity[key]}"
+            for key in ("idle_ms", "key_events", "mouse_button_events", "mouse_motion_events")
+            if key in input_activity and input_activity[key] is not None
+        ]
+        click.echo(f"input: {', '.join(input_parts) if input_parts else 'available'}")
+    camera = current.get("camera") or {}
+    if camera.get("available"):
+        click.echo(
+            f"camera: devices={camera.get('device_count', 0)}, busy={camera.get('busy_count', 0)}"
+        )
+    camera_activity = _current_camera_activity(current)
+    if camera_activity:
+        context_bits = _camera_activity_context_bits(camera_activity)
+        click.echo(
+            "camera_activity: "
+            f"{camera_activity.get('activity_type', 'unknown')} "
+            f"conf={camera_activity.get('confidence', 0)} "
+            f"{context_bits} "
+            f"{_short_context_text(camera_activity.get('summary'), 140)}"
+        )
+    click.echo(f"confidence: {current.get('confidence', 0)}")
+    click.echo(f"encoder: {current.get('encoder', 'unknown')}")
+    reasoning = _context_understanding_lines(
+        current,
+        boundary=None,
+        detail="detailed",
+        sections=["identity", "signals", "evidence", "kg", "reasoning"],
+    )
+    if reasoning:
+        click.echo("\n[Understanding]")
+        for line in reasoning:
+            click.echo(line)
+
+
+def _print_live_context(current: dict, boundary: dict, cycle_count: int, context_cfg) -> None:
+    mode = str(getattr(context_cfg, "run_output_mode", "single_line") or "single_line").lower()
+    detail = str(getattr(context_cfg, "run_output_detail", "standard") or "standard").lower()
+    sections = list(getattr(context_cfg, "run_output_sections", []) or [])
+    max_width = int(getattr(context_cfg, "run_output_max_width", 220) or 220)
+    if mode in {"multiline", "multi_line", "block"}:
+        click.echo("")
+        click.echo(f"[Context live] #{cycle_count} {current.get('timestamp', '')}")
+        click.echo(f"judgement: {_context_judgement_line(current)}")
+        for line in _context_understanding_lines(current, boundary=boundary, detail=detail, sections=sections):
+            click.echo(line)
+        return
+    activity = str(current.get("activity_type") or "unclassified")[:24]
+    project = str(current.get("active_project") or "unclassified")[:28]
+    task = str(current.get("active_task") or "unclassified")[:46]
+    confidence = current.get("confidence", 0)
+    importance = current.get("importance_score", 0)
+    reason = str(boundary.get("reason") or "same_segment")[:18]
+    prediction = boundary.get("prediction_error", 0)
+    kg_match = current.get("kg_match") or {}
+    kg_score = kg_match.get("score") if isinstance(kg_match, dict) else None
+    kg_text = f" kg={kg_score}" if kg_score is not None else " kg=-"
+    line = (
+        f"\r[Context live] #{cycle_count} "
+        f"judgement={_context_judgement_compact(current)} "
+        f"activity={activity} project={project} task={task} "
+        f"conf={confidence} imp={importance} boundary={reason}:{prediction}{kg_text}"
+    )
+    if detail in {"standard", "detailed", "debug"}:
+        evidence = ",".join(str(x) for x in (current.get("evidence_sources") or [])[:4]) or "-"
+        because = _context_because(current)
+        line = f"{line} evidence={evidence} because={because}"
+    if detail in {"detailed", "debug"} and current.get("screen_text_summary"):
+        line = f"{line} screen={str(current.get('screen_text_summary'))[:50]}"
+    typing_text = _current_typing_text(current)
+    if detail in {"detailed", "debug"} and typing_text:
+        line = f"{line} typing={typing_text[:50]}"
+    elif detail in {"detailed", "debug"} and _typing_text_unavailable(current):
+        line = f"{line} typing={_typing_status_label(current)}"
+    camera_activity = _current_camera_activity(current)
+    if detail in {"detailed", "debug"} and camera_activity:
+        line = (
+            f"{line} camera={camera_activity.get('activity_type', 'unknown')}"
+            f":{camera_activity.get('confidence', 0)}"
+            f"{_camera_activity_context_bits(camera_activity, compact=True)}"
+        )
+    click.echo(line[:max_width].ljust(max_width), nl=False)
+
+
+def _context_understanding_lines(
+    current: dict,
+    *,
+    boundary: dict | None,
+    detail: str,
+    sections: list[str],
+) -> list[str]:
+    selected = set(sections or _default_context_sections(detail))
+    lines: list[str] = []
+    typing_text = _current_typing_text(current)
+    input_activity = current.get("input_activity") or {}
+    if typing_text and (
+        input_activity.get("attention_active")
+        or input_activity.get("typing_context_collected")
+        or int(input_activity.get("key_events") or 0) > 0
+    ):
+        lines.append(f"typing_focus: {_short_context_text(typing_text, 220)}")
+    if "identity" in selected:
+        lines.append(
+            "identity: "
+            f"activity={current.get('activity_type', 'unclassified')} | "
+            f"project={current.get('active_project', 'unclassified')} | "
+            f"area={current.get('active_area', 'unclassified')} | "
+            f"task={current.get('active_task', 'unclassified')}"
+        )
+    if "signals" in selected:
+        signal_parts = [
+            f"app={current.get('app') or '-'}",
+            f"window={_short_context_text(current.get('window_title'), 80)}",
+        ]
+        if current.get("active_file"):
+            signal_parts.append(f"file={_short_context_text(current.get('active_file'), 80)}")
+        input_activity = current.get("input_activity") or {}
+        if input_activity.get("available"):
+            signal_parts.append(
+                "input="
+                f"keys={input_activity.get('key_events', 0)},"
+                f"mouse={input_activity.get('mouse_button_events', 0)}/"
+                f"{input_activity.get('mouse_motion_events', 0)},"
+                f"typing={bool(input_activity.get('typing_context_collected'))}"
+            )
+        camera = current.get("camera") or {}
+        if camera.get("available"):
+            signal_parts.append(
+                "camera="
+                f"devices={camera.get('device_count', 0)},"
+                f"busy={camera.get('busy_count', 0)}"
+            )
+        lines.append("signals: " + " | ".join(signal_parts))
+    if "evidence" in selected:
+        evidence = ", ".join(str(x) for x in current.get("evidence_sources") or []) or "-"
+        lines.append(f"evidence: {evidence}")
+        if detail in {"detailed", "debug"}:
+            if current.get("screen_text_summary"):
+                lines.append(f"screen_text: {_short_context_text(current.get('screen_text_summary'), 160)}")
+            typing_text = _current_typing_text(current)
+            if typing_text:
+                lines.append(f"typing: {_short_context_text(typing_text, 160)}")
+            elif _typing_text_unavailable(current):
+                lines.append(f"typing: {_typing_status_message(current)}")
+            camera_activity = _current_camera_activity(current)
+            if camera_activity:
+                lines.append(
+                    "camera_activity: "
+                    f"{camera_activity.get('activity_type', 'unknown')} | "
+                    f"confidence={camera_activity.get('confidence', 0)} | "
+                    f"{_camera_activity_context_bits(camera_activity)} | "
+                    f"{_short_context_text(camera_activity.get('summary'), 160)}"
+                )
+    if "kg" in selected:
+        kg_match = current.get("kg_match") or {}
+        if isinstance(kg_match, dict) and kg_match:
+            lines.append(
+                "kg: "
+                f"node={_short_context_text(kg_match.get('title'), 100)} | "
+                f"score={kg_match.get('score', 0)} | "
+                f"matched={', '.join(str(x) for x in kg_match.get('matched_terms', [])[:8])}"
+            )
+        else:
+            lines.append("kg: no confident KG match")
+    if "reasoning" in selected:
+        concepts = ", ".join(str(x) for x in (current.get("dominant_concepts") or [])[:10]) or "-"
+        lines.append(
+            "reasoning: "
+            f"{_context_because(current)} | concepts={concepts} | "
+            f"confidence={current.get('confidence', 0)} | importance={current.get('importance_score', 0)} | "
+            f"encoder={current.get('encoder', 'unknown')}"
+        )
+    if "boundary" in selected and boundary is not None:
+        lines.append(
+            "boundary: "
+            f"{boundary.get('reason', 'same_segment')} | "
+            f"prediction_error={boundary.get('prediction_error', 0)} | "
+            f"signature={_short_context_text(boundary.get('signature'), 100)}"
+        )
+    return lines
+
+
+def _default_context_sections(detail: str) -> list[str]:
+    if detail == "compact":
+        return ["identity", "boundary"]
+    if detail == "debug":
+        return ["identity", "signals", "evidence", "kg", "reasoning", "boundary"]
+    return ["identity", "signals", "evidence", "kg", "reasoning", "boundary"]
+
+
+def _context_because(current: dict) -> str:
+    reasons: list[str] = []
+    if current.get("kg_match"):
+        reasons.append("KG match")
+    if _current_camera_activity(current):
+        reasons.append("camera activity")
+    if current.get("screen_text_summary"):
+        reasons.append("screen text")
+    if _current_typing_text(current) or current.get("typing_text_status"):
+        reasons.append("typing")
+    if current.get("window_title"):
+        reasons.append("window title")
+    if current.get("active_file"):
+        reasons.append("active file")
+    if not reasons:
+        reasons.append("desktop/input metadata")
+    return "+".join(reasons)
+
+
+def _current_camera_activity(current: dict) -> dict:
+    camera_activity = current.get("camera_activity")
+    if isinstance(camera_activity, dict) and camera_activity:
+        return camera_activity
+    camera = current.get("camera")
+    if isinstance(camera, dict):
+        nested = camera.get("activity")
+        if isinstance(nested, dict) and nested:
+            return nested
+    return {}
+
+
+def _camera_activity_context_bits(camera_activity: dict, *, compact: bool = False) -> str:
+    window = camera_activity.get("context_window_seconds")
+    previous = camera_activity.get("previous_result_count")
+    parts: list[str] = []
+    if window not in {None, ""}:
+        parts.append(f"ctx={window}s" if compact else f"context_window={window}s")
+    if previous not in {None, ""}:
+        parts.append(f"prev={previous}" if compact else f"previous_results={previous}")
+    if compact:
+        return (":" + ",".join(parts)) if parts else ""
+    return " ".join(parts)
+
+
+def _context_judgement_line(current: dict) -> str:
+    evidence = ",".join(str(x) for x in (current.get("evidence_sources") or [])[:6]) or "-"
+    return (
+        f"activity={current.get('activity_type', 'unclassified')} | "
+        f"project={current.get('active_project', 'unclassified')} | "
+        f"area={current.get('active_area', 'unclassified')} | "
+        f"task={_short_context_text(current.get('active_task'), 100)} | "
+        f"confidence={current.get('confidence', 0)} | "
+        f"evidence={evidence}"
+    )
+
+
+def _context_judgement_compact(current: dict) -> str:
+    activity = str(current.get("activity_type") or "unclassified")[:18]
+    project = str(current.get("active_project") or "unclassified")[:18]
+    task = str(current.get("active_task") or "unclassified")[:24]
+    confidence = current.get("confidence", 0)
+    return f"{activity}/{project}/{task}@{confidence}"
+
+
+def _format_camera_monitor_judgement(payload: dict) -> str:
+    hint = payload.get("context_hint") if isinstance(payload.get("context_hint"), dict) else {}
+    judgement = hint.get("context_judgement") if isinstance(hint.get("context_judgement"), dict) else hint
+    final_context = payload.get("final_context") if isinstance(payload.get("final_context"), dict) else {}
+    label = str(payload.get("primary_label") or "unknown")
+    confidence = payload.get("confidence", 0)
+    final_activity = final_context.get("activity_type") or "-"
+    final_project = final_context.get("active_project") or "-"
+    final_area = final_context.get("active_area") or "-"
+    final_task = _short_context_text(final_context.get("active_task"), 80)
+    final_confidence = final_context.get("confidence", 0)
+    return (
+        "[camera-monitor:judgement] "
+        f"visual={label}@{confidence} | "
+        f"final="
+        f"activity={final_activity}, project={final_project}, area={final_area}, "
+        f"task={final_task}, confidence={final_confidence} | "
+        f"draft="
+        f"activity={judgement.get('activity_type') or '-'}, "
+        f"project={judgement.get('active_project') or '-'}, "
+        f"area={judgement.get('active_area') or '-'}, "
+        f"task={_short_context_text(judgement.get('active_task'), 80)}, "
+        f"confidence={judgement.get('confidence', 0)}, "
+        f"encoder={judgement.get('encoder') or '-'}"
+    )
+
+
+def _current_typing_text(current: dict) -> str:
+    return str(current.get("typing_display") or current.get("typing_summary") or "").strip()
+
+
+def _typing_text_unavailable(current: dict) -> bool:
+    return str(current.get("typing_text_status") or "").startswith("text_unavailable")
+
+
+def _typing_status_label(current: dict) -> str:
+    status = str(current.get("typing_text_status") or "")
+    if status == "text_unavailable_from_ime_composition":
+        return "text-unavailable-ime"
+    if status == "text_unavailable_from_keycode":
+        return "text-unavailable-keycode"
+    return "text-unavailable"
+
+
+def _typing_status_message(current: dict) -> str:
+    status = str(current.get("typing_text_status") or "")
+    method = str(current.get("typing_capture_method") or "input collector")
+    if status == "text_unavailable_from_ime_composition":
+        return f"key events detected, composed IME text unavailable from {method}"
+    if status == "text_unavailable_from_keycode":
+        return f"key events detected, text unavailable from {method}"
+    return "key events detected, text unavailable"
+
+
+def _short_context_text(value: object, limit: int) -> str:
+    text = str(value or "-").replace("\n", " ")
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
 
 
 def _run_secondbrain_cycle(
